@@ -486,6 +486,7 @@ describe('multi-session panel & account-sync', () => {
     const res = await handleCheckHook(
       { lastUserInput: '/check', conversationId: 'conv-1' },
       {
+        claimCommand: () => ({ claimed: true }), // Durable claims are covered in check-hook.test.mjs.
         ensurePanel: async () => ({ ok: true, alreadyRunning: false, pid: 4242, port: 18721, url: 'http://127.0.0.1:18721' }),
         openBrowser: (u) => { openedUrl = u; },
         overviewBuilder: async () => ({

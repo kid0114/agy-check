@@ -7,12 +7,14 @@
  * When the user submits `/check` (or `/check [panel|ls|session|sync|refresh|stop]`),
  * this hook intercepts the turn BEFORE any model call, launches/reuses the local
  * WebUI panel and opens it automatically (for `/check` / `/check panel`),
- * and renders a concise English Markdown summary inline via `metadata.user_markdown`
- * with `terminationBehavior: "terminate"`.
+ * and renders a concise English Markdown summary with
+ * `terminationBehavior: "terminate"`. A durable, atomic user-turn claim prevents
+ * re-entry from repeating side effects; duplicates fail closed as terminal errors.
  */
 
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('crypto');
 const { resolveAntigravityPath } = require('./paths.js');
 const { buildPanelOverview, getSessionDetail, formatGapShort } = require('./panel-data.js');
 const { ensurePanelRunning, stopPanelDaemon, setLanNetworks, requestPairingCode, revokePairedDevices, DEFAULT_PORT } = require('./panel-server.js');
@@ -33,29 +35,20 @@ function parseCheckInput(rawInput) {
 
   // Match direct slash command `/check ...` or skill-wrapped `<USER_REQUEST>\n/check ...`
   let line = trimmed;
-  const unwrapped = trimmed.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  const unwrapped = trimmed.match(/^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
   if (unwrapped) {
     line = unwrapped[1].trim();
   }
 
-  // Handle agy's slash-skill expansion if it prepends a skill directive containing `/check`
-  const directMatch = line.match(/^\/check(?:\s+([\s\S]*))?$/i);
-  let rest = null;
-  if (directMatch) {
-    rest = (directMatch[1] || '').trim();
-  } else {
-    // Check first line if agy expanded skill instructions below `/check`
-    const firstLine = line.split('\n')[0].trim();
-    const firstMatch = firstLine.match(/^\/check(?:\s+(.*))?$/i);
-    if (firstMatch) {
-      rest = (firstMatch[1] || '').trim();
-    } else if (/^Use the [`'"]?check[`'"]? skill/i.test(firstLine) || /<skill[^>]*name=["']check["']/i.test(line)) {
-      const argMatch = line.match(/(?:arguments?|user input|args?)\s*:\s*(.+)/i);
-      rest = argMatch ? argMatch[1].trim() : '';
-    }
-  }
-
-  if (rest === null) return null;
+  // Only an explicit command at the beginning of the user request is executable.
+  // Mentions, quoted XML and generic "use the check skill" prose are not commands.
+  // agy can append the expanded skill after the command's first line.
+  const [firstLine, ...following] = line.split(/\r?\n/);
+  const suffix = following.join('\n').trim();
+  if (suffix && !/^<SKILL(?:\s|>)/i.test(suffix)) return null;
+  const directMatch = firstLine.trim().match(/^\/check(?:[ \t]+(.*))?$/i);
+  if (!directMatch) return null;
+  const rest = (directMatch[1] || '').trim();
 
   const tokens = rest ? rest.split(/\s+/).filter(Boolean) : [];
   const sub = (tokens[0] || 'panel').toLowerCase();
@@ -208,6 +201,85 @@ function buildTerminateResponse(markdown) {
   };
 }
 
+function buildHookError(message) {
+  return {
+    injectSteps: [{ errorMessage: { userMessage: `agy-check: ${message}` } }],
+    terminationBehavior: 'terminate',
+  };
+}
+
+const TRANSCRIPT_LIMIT = 2 * 1024 * 1024;
+
+function latestUserTurn(transcriptPath) {
+  if (typeof transcriptPath !== 'string' || !path.isAbsolute(transcriptPath)) {
+    throw new Error('Missing transcript path');
+  }
+  // Prefer agy's compact transcript, whose user content and step index are stable.
+  const compact = transcriptPath.replace(/transcript_full\.jsonl$/, 'transcript.jsonl');
+  const target = fs.existsSync(compact) ? compact : transcriptPath;
+  const fd = fs.openSync(target, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const start = Math.max(0, size - TRANSCRIPT_LIMIT);
+    const buffer = Buffer.alloc(Math.min(size, TRANSCRIPT_LIMIT));
+    const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, start);
+    let text = buffer.toString('utf8', 0, bytesRead);
+    if (start > 0) text = text.slice(text.indexOf('\n') + 1);
+    const lines = text.split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let entry;
+      try { entry = JSON.parse(lines[i]); } catch { continue; }
+      if (entry?.type !== 'USER_INPUT' || entry.source !== 'USER_EXPLICIT') continue;
+      if (!Number.isSafeInteger(entry.step_index) || entry.step_index < 0 ||
+          typeof entry.created_at !== 'string' || !Number.isFinite(Date.parse(entry.created_at)) ||
+          typeof entry.content !== 'string') {
+        throw new Error('Invalid user-turn identity');
+      }
+      return entry;
+    }
+    throw new Error('No user turn in bounded transcript');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function claimCheckCommand(payload, parsed, rootDir = null) {
+  if (typeof payload?.conversationId !== 'string' || !payload.conversationId.trim()) {
+    throw new Error('Missing conversation identity');
+  }
+  const turn = latestUserTurn(payload.transcriptPath);
+  const current = parseCheckInput(turn.content);
+  // A stale lastUserInput must not intercept a newer ordinary message.
+  if (!current) return { passthrough: true };
+  if (JSON.stringify(current) !== JSON.stringify(parsed)) {
+    throw new Error('Stale command input');
+  }
+  const identity = JSON.stringify([payload.conversationId, turn.step_index, turn.created_at, current]);
+  const key = createHash('sha256').update(identity).digest('hex');
+  const dir = rootDir ? path.join(rootDir, 'check-hook-claims') : resolveAntigravityPath('check-hook-claims');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, key);
+  let fd;
+  try {
+    // Separate hook processes (including concurrent invocations) share this claim.
+    // Never expire/release it: a crash after a side effect must not replay the action.
+    fd = fs.openSync(file, 'wx', 0o600);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    // Emit one terminal diagnostic at most, not an ever-growing wall of messages.
+    try {
+      const blocked = fs.openSync(`${file}.blocked`, 'wx', 0o600);
+      fs.closeSync(blocked);
+      return { duplicate: true, report: true };
+    } catch (blockedError) {
+      if (blockedError.code !== 'EEXIST') throw blockedError;
+      return { duplicate: true, report: false };
+    }
+  }
+  fs.closeSync(fd);
+  return { claimed: true };
+}
+
 function clearPendingInvocationTimer(conversationId, rootDir = null) {
   const key = String(conversationId || '').trim().replace(/[^a-zA-Z0-9._-]/g, '_');
   if (!key) return;
@@ -230,7 +302,30 @@ function clearPendingInvocationTimer(conversationId, rootDir = null) {
 async function handleCheckHook(payload, deps = {}) {
   const parsed = parseCheckInput(payload?.lastUserInput);
   if (!parsed) return {};
+  if (payload.hookEventName && payload.hookEventName !== 'PreInvocation') return {};
+  const rootDir = deps.rootDir ?? null;
+  let claim;
+  try {
+    claim = (deps.claimCommand || claimCheckCommand)(payload, parsed, rootDir);
+  } catch {
+    return buildHookError('Cannot safely identify or claim this user command. No action was run. Use agy-check in a terminal.');
+  }
+  if (claim.passthrough) return {};
+  clearPendingInvocationTimer(payload?.conversationId, rootDir);
+  if (claim.duplicate) {
+    return claim.report
+      ? buildHookError('Blocked repeated /check hook entry; no action was repeated. Cancel this turn and use agy-check in a terminal. If it recurs, disable the agy-check-slash-command hook.')
+      : { terminationBehavior: 'terminate' };
+  }
+  try {
+    return await executeCheckCommand(payload, parsed, deps);
+  } catch {
+    // Once claimed, never fall through to the model or retry a possibly completed action.
+    return buildHookError('Command failed after being claimed; it will not be retried automatically. Inspect the panel or use agy-check in a terminal.');
+  }
+}
 
+async function executeCheckCommand(payload, parsed, deps) {
   const {
     rootDir = null,
     port = DEFAULT_PORT,
@@ -246,12 +341,10 @@ async function handleCheckHook(payload, deps = {}) {
     revokeDevices = revokePairedDevices,
   } = deps;
 
-  // Since we terminate before the model runs, PostInvocation will not fire;
-  // clear pendingStartMs written by invocation-timer so the panel does not
-  // display this session as stuck in "generating".
-  clearPendingInvocationTimer(payload?.conversationId, rootDir);
-
   const { subcommand, args } = parsed;
+  if (!['panel', 'stop', 'session', 'inspect', 'sync', 'refresh', 'ls', 'list', 'status', 'lan', 'phone'].includes(subcommand)) {
+    return buildHookError('Unknown /check subcommand. Use panel, ls, session, sync, refresh, lan, or stop.');
+  }
 
   if (subcommand === 'stop') {
     const res = await stopPanel({ rootDir });
@@ -411,5 +504,8 @@ module.exports = {
   formatOverviewMarkdown,
   formatSessionMarkdown,
   buildTerminateResponse,
+  buildHookError,
+  latestUserTurn,
+  claimCheckCommand,
   handleCheckHook,
 };

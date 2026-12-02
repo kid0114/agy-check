@@ -282,6 +282,8 @@ function configureCheckHook(baseDir = __dirname, options = {}) {
     }
   }
 
+  // An upgrade must not undo an operator's emergency disable / opt-out.
+  if (hooks['agy-check-slash-command']?.enabled === false) entry.enabled = false;
   const prev = JSON.stringify(hooks['agy-check-slash-command'] || null);
   const next = JSON.stringify(entry);
   let changed = false;
