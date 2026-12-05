@@ -1,5 +1,5 @@
 {
   "name": "agy-check",
-  "version": "0.4.1",
-  "description": "Multi-device dashboard, session manager & 1-click multi-account switcher for Antigravity CLI (agy) — persistent OS-keyring auth profiles, Gemini & 3P quota, prompt cache hit rate & phone PWA"
+  "version": "0.5.0",
+  "description": "Multi-device dashboard & 1-click multi-account switcher for Antigravity CLI (agy) — usage heatmap, 5h/weekly Gemini & 3P quota, prompt cache hit rate, light/dark themes & phone PWA"
 }
