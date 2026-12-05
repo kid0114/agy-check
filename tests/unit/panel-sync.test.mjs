@@ -13,6 +13,8 @@ const { renderPanelHtml } = require('../../runtime/panel-ui.js');
 
 describe('panel auto-sync and heartbeat', () => {
   test('SSE streams ready with uiHash, emits periodic ping heartbeats, and auto-refreshes stale quota while clients are open', async () => {
+    const prevQuotaRefresh = process.env.AGY_CHECK_QUOTA_REFRESH;
+    process.env.AGY_CHECK_QUOTA_REFRESH = 'auto';
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-check-sync-'));
     fs.mkdirSync(path.join(tmp, 'presence'), { recursive: true });
     let quotaCalls = 0;
@@ -79,6 +81,8 @@ describe('panel auto-sync and heartbeat', () => {
       assert.ok(quotaCalls >= 1, 'stale cloud quota auto-refreshed while SSE client was connected');
     } finally {
       await panel.close();
+      if (prevQuotaRefresh === undefined) delete process.env.AGY_CHECK_QUOTA_REFRESH;
+      else process.env.AGY_CHECK_QUOTA_REFRESH = prevQuotaRefresh;
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

@@ -164,7 +164,7 @@ function writeEndpointPool(rootDir, endpoints) {
  * it later. Token stays in a 0600 file inside agy's data dir.
  */
 function handoffEndpoint(options = {}) {
-  const { env = process.env, rootDir = null, now = Date.now() } = options;
+  const { env = process.env, rootDir = null, now = Date.now(), skipNonInteractive = false } = options;
   const deps = resolveDeps(options.deps);
   const ep = resolveLsEndpoint(env);
   if (!ep) {
@@ -176,6 +176,12 @@ function handoffEndpoint(options = {}) {
   const agyPid = deps.listenerPid(ep.port);
   if (!agyPid) {
     return { ok: false, error: 'The agy API address in this environment is not listening anymore' };
+  }
+  if (skipNonInteractive) {
+    const cmd = deps.processCommand(agyPid);
+    if (cmd && !isInteractiveAgyCommand(cmd)) {
+      return { ok: false, skipped: 'non_interactive', agyPid };
+    }
   }
   const pool = readEndpointPool(rootDir)
     .filter((e) => e.port !== ep.port && e.agyPid !== agyPid)
@@ -195,8 +201,10 @@ function handoffEndpoint(options = {}) {
 /**
  * Silently records the calling agy window's API endpoint when invoked inside
  * an agent-executed shell carrying ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN.
- * Fast no-op when env vars are absent or the exact live endpoint is already at
- * the head of the pool (avoids redundant lsof calls and fs.watch churn).
+ * Fast no-op when env vars are absent or the exact live endpoint is already
+ * present anywhere in the pool (avoids multi-window thrashing, redundant lsof
+ * calls, and fs.watch churn). Skips ephemeral non-interactive `agy -p` windows
+ * by default so they cannot evict live interactive windows from the pool.
  */
 function maybeAutoHandoffEndpoint(options = {}) {
   const { env = process.env, rootDir = null } = options;
@@ -205,18 +213,21 @@ function maybeAutoHandoffEndpoint(options = {}) {
   const deps = resolveDeps(options.deps);
   try {
     const pool = readEndpointPool(rootDir);
-    const head = pool[0];
-    if (
-      head &&
-      head.host === ep.host &&
-      head.port === ep.port &&
-      head.csrfToken === ep.csrfToken &&
-      head.agyPid &&
-      deps.isPidAlive(head.agyPid)
-    ) {
-      return { ok: true, unchanged: true, agyPid: head.agyPid, endpointCount: pool.length };
+    const existing = pool.find(
+      (e) =>
+        e.host === ep.host &&
+        e.port === ep.port &&
+        e.csrfToken === ep.csrfToken &&
+        e.agyPid &&
+        deps.isPidAlive(e.agyPid)
+    );
+    if (existing) {
+      return { ok: true, unchanged: true, agyPid: existing.agyPid, endpointCount: pool.length };
     }
-    return handoffEndpoint(options);
+    return handoffEndpoint({
+      ...options,
+      skipNonInteractive: options.skipNonInteractive !== false,
+    });
   } catch (err) {
     return { ok: false, error: err && err.message ? err.message : 'Auto handoff failed' };
   }

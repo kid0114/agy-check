@@ -179,6 +179,26 @@ describe('conversation ops', () => {
       assert.equal(auto3.ok, true);
       assert.equal(auto3.agyPid, 444);
       assert.equal(ops.readEndpointPool(root)[0].port, 50004);
+
+      // Multi-window pool hit: envOnly is now pool[1], not pool[0] — must NOT thrash lsof or rewrite pool.
+      const lookupsBeforeSecondWindow = listenerLookups;
+      const auto4 = ops.maybeAutoHandoffEndpoint({ rootDir: root, env: envOnly, deps: trackDeps });
+      assert.equal(auto4.ok, true);
+      assert.equal(auto4.unchanged, true);
+      assert.equal(auto4.agyPid, 333);
+      assert.equal(listenerLookups, lookupsBeforeSecondWindow, 'non-head live entry in pool must skip lsof lookup');
+
+      // Ephemeral non-interactive `agy -p` / `agy --print=...` must be skipped by auto-handoff.
+      const ephemeralEnv = { ANTIGRAVITY_LS_ADDRESS: 'localhost:50005', ANTIGRAVITY_CSRF_TOKEN: 'tok-5' };
+      listeners.set(50005, 555);
+      const nonInteractive = ops.maybeAutoHandoffEndpoint({
+        rootDir: root,
+        env: ephemeralEnv,
+        deps: { ...trackDeps, processCommand: () => '/usr/local/bin/agy --model gemini-4-carbon-high --print=hello' },
+      });
+      assert.equal(nonInteractive.ok, false);
+      assert.equal(nonInteractive.skipped, 'non_interactive');
+      assert.equal(ops.readEndpointPool(root).some(e => e.port === 50005), false);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

@@ -36,15 +36,22 @@ const {
   readSpeedCacheForConversation,
   resolveSessionSpeed,
   buildQuotaOverview,
+  findElapsedResetSinceLastRefresh,
+  formatLocalDayKey,
+  classifyModelProvider,
+  buildUsageHeatmap,
   buildPanelOverview,
   getSessionDetail,
 } = require('../../runtime/panel-data.js');
 const { getSpeedCachePath } = require('../../runtime/speed.js');
 const {
   createPanelServer,
+  stopPanelDaemon,
+  getPanelPidPath,
   getPanelLanSettingsPath,
   setLanNetworks,
   getLanAddresses,
+  computeOverviewDigest,
 } = require('../../runtime/panel-server.js');
 const { renderPanelHtml } = require('../../runtime/panel-ui.js');
 const { formatOverviewTable, formatSessionDetailText, parseCliArgs } = require('../../runtime/panel-cli.js');
@@ -998,5 +1005,401 @@ describe('multi-session panel & account-sync', () => {
       if (ls.listening) await new Promise(r => ls.close(r));
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test('panel.close severs active SSE and keep-alive sockets promptly, and stopPanelDaemon verifies exit & PID identity', async () => {
+    const http = require('node:http');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-check-close-'));
+    try {
+      const panel = createPanelServer({
+        rootDir: tmp,
+        port: 0,
+        lsEndpoint: false,
+        dataOptions: {
+          authOptions: { tokenReader: () => null },
+          runningSessions: [],
+          quotaFetcher: async () => [],
+        },
+      });
+      const { port } = await panel.listen();
+
+      // Open both an active SSE stream AND a pooled HTTP/1.1 keep-alive connection.
+      const agent = new http.Agent({ keepAlive: true });
+      const sseReq = http.get({ host: '127.0.0.1', port, path: '/api/events' });
+      await new Promise((resolve, reject) => {
+        sseReq.on('response', (res) => {
+          res.once('data', () => resolve());
+        });
+        sseReq.on('error', reject);
+      });
+      await new Promise((resolve, reject) => {
+        const req = http.get({ host: '127.0.0.1', port, path: '/api/health', agent }, (res) => {
+          res.resume();
+          res.on('end', resolve);
+        });
+        req.on('error', reject);
+      });
+
+      const t0 = Date.now();
+      await panel.close();
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed < 400, `panel.close() must sever SSE + keep-alive sockets fast (took ${elapsed}ms)`);
+      sseReq.destroy();
+      agent.destroy();
+
+      // stopPanelDaemon: refuses recycled PIDs, escalates SIGTERM->SIGKILL, and never lies when still alive.
+      const pidPath = getPanelPidPath(tmp);
+      fs.writeFileSync(pidPath, JSON.stringify({ pid: 99999, port: 18721, lan: false, startedAt: Date.now() }));
+      const signals = [];
+      const reused = await stopPanelDaemon({
+        rootDir: tmp,
+        deps: {
+          isPidAlive: () => true,
+          processCommand: () => '/Applications/Safari.app/Contents/MacOS/Safari',
+          kill: (pid, sig) => signals.push([pid, sig]),
+        },
+      });
+      assert.equal(reused.stopped, false);
+      assert.equal(reused.reason, 'pid_reused_cleaned');
+      assert.deepEqual(signals, [], 'must not signal a recycled unrelated PID');
+      assert.equal(fs.existsSync(pidPath), false);
+
+      fs.writeFileSync(pidPath, JSON.stringify({ pid: 88888, port: 18721, lan: false, startedAt: Date.now() }));
+      let alive = true;
+      const killed = await stopPanelDaemon({
+        rootDir: tmp,
+        deps: {
+          isPidAlive: () => alive,
+          processCommand: () => '/opt/homebrew/bin/node /Users/dev/agy-check/runtime/bin/agy-check.js panel --port 18721',
+          kill: (pid, sig) => {
+            signals.push([pid, sig]);
+            if (sig === 'SIGKILL') alive = false;
+          },
+          termWaitMs: 60,
+          killWaitMs: 100,
+          pollMs: 10,
+        },
+      });
+      assert.equal(killed.stopped, true);
+      assert.equal(killed.reason, 'killed');
+      assert.deepEqual(signals, [[88888, 'SIGTERM'], [88888, 'SIGKILL']]);
+      assert.equal(fs.existsSync(pidPath), false);
+
+      fs.writeFileSync(pidPath, JSON.stringify({ pid: 77777, port: 18721, lan: false, startedAt: Date.now() }));
+      const stuck = await stopPanelDaemon({
+        rootDir: tmp,
+        deps: {
+          isPidAlive: () => true,
+          processCommand: () => '/opt/homebrew/bin/node /Users/dev/agy-check/runtime/bin/agy-check.js panel --port 18721',
+          kill: () => {},
+          termWaitMs: 40,
+          killWaitMs: 40,
+          pollMs: 10,
+        },
+      });
+      assert.equal(stuck.stopped, false);
+      assert.equal(stuck.reason, 'still_alive');
+      assert.equal(fs.existsSync(pidPath), true, 'PID record must stay intact if daemon is still alive');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('post-sleep expired token recovery shares single-flight, respects backoff, and detects elapsed resetTime', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-check-post-sleep-'));
+    try {
+      // 1. findElapsedResetSinceLastRefresh detects newly crossed resetTime with +2s skew buffer
+      const base = Date.UTC(2026, 10, 27, 12, 0, 0);
+      const pq = { google: { fiveHour: { remainingFraction: 0.2, resetTime: new Date(base + 300_000).toISOString() } } };
+      assert.equal(findElapsedResetSinceLastRefresh([], pq, base, base + 300_500), null, 'within 2s skew buffer');
+      assert.equal(findElapsedResetSinceLastRefresh([], pq, base, base + 302_500), base + 300_000);
+      assert.equal(findElapsedResetSinceLastRefresh([], pq, base + 305_000, base + 310_000), null, 'already refreshed after reset');
+
+      // 2. Manual POST /api/quota/refresh recovers expired token via single-flight with persistToVault='if_saved'
+      let releaseRecovery;
+      const recoveryCalls = [];
+      let expired = true;
+      const panel = createPanelServer({
+        rootDir: tmp,
+        port: 0,
+        lsEndpoint: false,
+        authOptions: {
+          tokenReader: () => ({
+            accessToken: expired ? 'exp-tok' : 'fresh-tok',
+            email: 'wake@example.com',
+            expiry: new Date(Date.now() + (expired ? -3600_000 : 3600_000)).toISOString(),
+            hasRefreshToken: true,
+            sourceFormat: 'antigravity-cli',
+          }),
+        },
+        vaultExpiredRefresher: async (email, opts) => {
+          recoveryCalls.push({ email, persistToVault: opts.persistToVault });
+          await new Promise(r => { releaseRecovery = r; });
+          expired = false;
+          return { ok: true, refreshed: true, quotaRefreshed: true, vaultUpdated: false, email };
+        },
+        dataOptions: {
+          runningSessions: [],
+          quotaFetcher: async () => [],
+        },
+      });
+      const { url } = await panel.listen();
+      try {
+        const p1 = fetch(`${url}/api/quota/refresh`, { method: 'POST' });
+        const p2 = fetch(`${url}/api/quota/refresh`, { method: 'POST' });
+        await new Promise(r => setTimeout(r, 30));
+        assert.equal(recoveryCalls.length, 1, 'concurrent manual refreshes must share one single-flight recovery');
+        assert.equal(recoveryCalls[0].persistToVault, 'if_saved');
+        releaseRecovery();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        assert.equal(r1.status, 200);
+        assert.equal(r2.status, 200);
+        const [j1, j2] = await Promise.all([r1.json(), r2.json()]);
+        assert.equal(j1.ok, true);
+        assert.equal(j1.recovered, true);
+        assert.equal(j2.ok, true);
+      } finally {
+        await panel.close();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('cached account list surfaces both 5h and weekly quotas and updates overview digest', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-check-acct-weekly-'));
+    try {
+      const storePath = path.join(tmp, 'agy-hud-accounts-quota.json');
+      const now = Date.UTC(2026, 10, 28, 18, 0, 0);
+      const active5h = new Date(now + 4 * 3600_000).toISOString();
+      const expired5h = new Date(now - 3600_000).toISOString();
+      const wkReset = new Date(now + 5 * 86400_000).toISOString();
+
+      writeAccountQuotaSnapshot('one@example.com', {
+        tier: 'Google AI Ultra',
+        providerQuota: {
+          google: {
+            fiveHour: { remainingFraction: 0.81, resetTime: active5h },
+            weekly: { remainingFraction: 0.67, resetTime: wkReset },
+          },
+          claude: {
+            fiveHour: { remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z' },
+            weekly: { remainingFraction: 0, resetTime: wkReset },
+          },
+        },
+        data: [],
+      }, storePath);
+
+      writeAccountQuotaSnapshot('two@example.com', {
+        tier: 'Google AI Ultra',
+        providerQuota: {
+          google: {
+            fiveHour: { remainingFraction: 0.96, resetTime: expired5h },
+            weekly: { remainingFraction: 0.98, resetTime: wkReset },
+          },
+          claude: {
+            fiveHour: { remainingFraction: 1, resetTime: null },
+            weekly: { remainingFraction: 0.97, resetTime: wkReset },
+          },
+        },
+        data: [],
+      }, storePath);
+
+      const ov = await buildPanelOverview({
+        rootDir: tmp,
+        now,
+        accountStorePath: storePath,
+        runningSessions: [],
+        quotaFetcher: async () => [],
+        authOptions: {
+          tokenReader: () => ({
+            accessToken: 'tok-1',
+            email: 'one@example.com',
+            expiry: new Date(now + 3600_000).toISOString(),
+            sourceFormat: 'macos-keychain',
+          }),
+        },
+      });
+
+      assert.equal(ov.accounts.length, 2);
+      const accOne = ov.accounts.find(a => a.email === 'one@example.com');
+      const accTwo = ov.accounts.find(a => a.email === 'two@example.com');
+      assert.equal(accOne.quota.providers.find(p => p.key === 'google').fiveHour.percent, 81);
+      assert.equal(accOne.quota.providers.find(p => p.key === 'google').weekly.percent, 67);
+      assert.equal(accOne.quota.providers.find(p => p.key === 'claude').fiveHour, null);
+      assert.equal(accOne.quota.providers.find(p => p.key === 'claude').weekly.percent, 0);
+      assert.equal(accTwo.quota.providers.find(p => p.key === 'google').fiveHour, null);
+      assert.equal(accTwo.quota.providers.find(p => p.key === 'google').weekly.percent, 98);
+      assert.equal(accTwo.quota.providers.find(p => p.key === 'claude').fiveHour.percent, 100);
+      assert.equal(accTwo.quota.providers.find(p => p.key === 'claude').weekly.percent, 97);
+
+      // Overview digest reacts when a cached account's weekly quota changes
+      const d1 = computeOverviewDigest(ov);
+      accTwo.quota.providers.find(p => p.key === 'google').weekly.percent = 42;
+      const d2 = computeOverviewDigest(ov);
+      assert.notEqual(d1, d2);
+
+      // Rendered panel UI stays English, parses cleanly, and includes both 5h and weekly formatters
+      const html = renderPanelHtml();
+      assert.equal(CJK_RE.test(html), false);
+      assert.match(html, /fmtAcctProviderCell\('Gemini', g, 'acct-g'\)/);
+      assert.match(html, /fmtPopProviderHtml\('3P', c\)/);
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch);
+      new Function(scriptMatch[1]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('buildUsageHeatmap aggregates 16-week daily calendar and range-scoped model x account matrix', async () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = new Date(2026, 10, 28, 15, 0, 0).getTime();
+    const todayTurnTs = now - 2 * 60 * 60 * 1000;
+    const oldTurnTs = now - 4 * DAY;
+    const betaTurnTs = now - 5 * DAY;
+    const unattrTurnTs = now - 3 * DAY;
+
+    const sAlpha = {
+      conversationId: 'conv-alpha',
+      accountEmail: 'alpha@example.com',
+      lastActivityMs: todayTurnTs,
+      model: 'gemini-4-neon',
+      modelLabel: 'Gemini 4 Neon',
+      totalPrompt: 21000,
+      totalOutput: 1500,
+      turnsCount: 3,
+      estimatedCostUsd: 0.14,
+    };
+    const sBeta = {
+      conversationId: 'conv-beta',
+      accountEmail: 'beta@example.com',
+      lastActivityMs: betaTurnTs,
+      model: 'claude-sonnet-5-5',
+      modelLabel: 'Sonnet 5.5',
+      totalPrompt: 8000,
+      totalOutput: 600,
+      turnsCount: 1,
+      estimatedCostUsd: 0.05,
+    };
+    const sUnattr = {
+      conversationId: 'conv-old',
+      accountEmail: null,
+      lastActivityMs: unattrTurnTs,
+      model: 'gemini-4-carbon',
+      modelLabel: 'Gemini 4 Carbon',
+      totalPrompt: 5000,
+      totalOutput: 400,
+      turnsCount: 1,
+      estimatedCostUsd: 0.02,
+    };
+
+    const turnsByConv = new Map([
+      ['conv-alpha', [
+        { createdAtMs: todayTurnTs, model: 'gemini-4-neon', modelLabel: 'Gemini 4 Neon', totalPrompt: 10000, outputTokens: 500, estimatedCostUsd: 0.04 },
+        { createdAtMs: todayTurnTs + 60_000, model: 'claude-opus-5-5', modelLabel: 'Opus 5.5', totalPrompt: 6000, outputTokens: 600, estimatedCostUsd: 0.08 },
+        { createdAtMs: oldTurnTs, model: 'gemini-4-neon', modelLabel: 'Gemini 4 Neon', totalPrompt: 5000, outputTokens: 400, estimatedCostUsd: 0.02 },
+      ]],
+      ['conv-beta', [
+        { createdAtMs: betaTurnTs, model: 'claude-sonnet-5-5', modelLabel: 'Sonnet 5.5', totalPrompt: 8000, outputTokens: 600, estimatedCostUsd: 0.05 },
+      ]],
+      ['conv-old', [
+        { createdAtMs: unattrTurnTs, model: 'gemini-4-carbon', modelLabel: 'Gemini 4 Carbon', totalPrompt: 5000, outputTokens: 400, estimatedCostUsd: 0.02 },
+      ]],
+    ]);
+
+    const hm = buildUsageHeatmap({
+      eligibleSessions: [sAlpha, sBeta, sUnattr],
+      filteredSessions: [sAlpha],
+      turnsByConv,
+      accounts: [
+        { email: 'beta@example.com', isActive: false },
+        { email: 'alpha@example.com', isActive: true },
+      ],
+      auth: { activeEmail: 'alpha@example.com' },
+      range: '24h',
+      now,
+    });
+
+    assert.equal(hm.weeks, 16);
+    assert.equal(hm.todayKey, formatLocalDayKey(now));
+    assert.equal(hm.unattributedSessions, 0);
+
+    // Active account is ordered first; unattributed appears last because eligibleSessions had unattributed usage
+    assert.equal(hm.accounts[0].key, 'alpha@example.com');
+    assert.equal(hm.accounts[0].isActive, true);
+    assert.equal(hm.accounts[1].key, 'beta@example.com');
+    assert.equal(hm.accounts[2].key, '__unattributed__');
+    assert.equal(hm.accounts[2].attributed, false);
+
+    // Provider classification distinguishes Gemini vs 3P
+    assert.equal(classifyModelProvider('gemini-4-neon', 'Gemini 4 Neon'), 'gemini');
+    assert.equal(classifyModelProvider('claude-opus-5-5', 'Opus 5.5'), '3p');
+    const byKey = new Map(hm.models.map(m => [m.key, m]));
+    assert.equal(byKey.get('gemini-4-neon').provider, 'gemini');
+    assert.equal(byKey.get('claude-opus-5-5').provider, '3p');
+    assert.equal(byKey.get('claude-sonnet-5-5').provider, '3p');
+
+    // Calendar covers all 4 distinct days across eligibleSessions despite range=24h
+    const calDays = new Set(hm.calendarCells.map(c => c[0]));
+    assert.equal(calDays.has(formatLocalDayKey(todayTurnTs)), true);
+    assert.equal(calDays.has(formatLocalDayKey(oldTurnTs)), true);
+    assert.equal(calDays.has(formatLocalDayKey(betaTurnTs)), true);
+    assert.equal(calDays.has(formatLocalDayKey(unattrTurnTs)), true);
+
+    // Matrix respects 24h cutoff: only today's two turns of sAlpha are counted (oldTurnTs is excluded)
+    assert.equal(hm.matrixCells.length, 2);
+    const matTokens = hm.matrixCells.reduce((acc, c) => acc + c[2], 0);
+    const matTurns = hm.matrixCells.reduce((acc, c) => acc + c[4], 0);
+    assert.equal(matTokens, (10000 + 500) + (6000 + 600));
+    assert.equal(matTurns, 2);
+
+    // When all eligible sessions are attributed, __unattributed__ is omitted and multi-model totals stay separated
+    const hmClean = buildUsageHeatmap({
+      eligibleSessions: [sAlpha],
+      filteredSessions: [sAlpha],
+      turnsByConv,
+      accounts: [{ email: 'alpha@example.com', isActive: true }],
+      auth: { activeEmail: 'alpha@example.com' },
+      range: 'all',
+      now,
+    });
+    assert.equal(hmClean.accounts.some(a => a.key === '__unattributed__'), false);
+    assert.equal(hmClean.matrixCells.length, 2);
+    const cleanByModel = new Map(hmClean.matrixCells.map(c => [hmClean.models[c[0]].key, { tokens: c[2], turns: c[4] }]));
+    assert.deepEqual(cleanByModel.get('gemini-4-neon'), { tokens: 10500 + 5400, turns: 2 });
+    assert.deepEqual(cleanByModel.get('claude-opus-5-5'), { tokens: 6600, turns: 1 });
+
+    // Unattributed session in filteredSessions is only counted if it actually contributes in-range turns
+    const hmOutOfWindowUnattr = buildUsageHeatmap({
+      eligibleSessions: [sAlpha, sUnattr],
+      filteredSessions: [sAlpha, sUnattr],
+      turnsByConv,
+      accounts: [{ email: 'alpha@example.com', isActive: true }],
+      auth: { activeEmail: 'alpha@example.com' },
+      range: '24h',
+      now,
+    });
+    assert.equal(hmOutOfWindowUnattr.unattributedSessions, 0);
+
+    // Under range='all', sUnattr contributes to matrix and increments unattributedSessions
+    const hmAll = buildUsageHeatmap({
+      eligibleSessions: [sAlpha, sUnattr],
+      filteredSessions: [sAlpha, sUnattr],
+      turnsByConv,
+      accounts: [{ email: 'alpha@example.com', isActive: true }],
+      auth: { activeEmail: 'alpha@example.com' },
+      range: 'all',
+      now,
+    });
+    assert.equal(hmAll.unattributedSessions, 1);
+
+    // computeOverviewDigest changes when only heatmap todayKey or unattributedSessions changes
+    const baseOv = { auth: {}, quota: {}, accounts: [], summary: {}, sessions: [], heatmap: hmClean };
+    const dig1 = computeOverviewDigest(baseOv);
+    const dig2 = computeOverviewDigest({ ...baseOv, heatmap: { ...hmClean, todayKey: '2026-11-29' } });
+    const dig3 = computeOverviewDigest({ ...baseOv, heatmap: { ...hmClean, unattributedSessions: 2 } });
+    assert.notEqual(dig1, dig2);
+    assert.notEqual(dig1, dig3);
   });
 });

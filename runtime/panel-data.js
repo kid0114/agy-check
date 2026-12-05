@@ -13,6 +13,7 @@ const { simplifyModelName, formatQuotaPercent, formatDuration } = require('./ren
 const { getSpeedCachePath, estimateTokens } = require('./speed.js');
 const { readAllSessionSnapshots } = require('./session-snapshot.js');
 const { inspectLiveAuth, detectRunningAgySessions, resolveSyncScriptPath } = require('./account-sync.js');
+const { isManualQuotaRefresh, SETTINGS_FILE } = require('./quota-mode.js');
 
 const DEFAULT_TTL_GAP_MS = 5 * 60 * 1000;
 const ACTIVE_WINDOW_MS = 30 * 60 * 1000;
@@ -1292,10 +1293,79 @@ function buildQuotaOverview(quotaModels, providerQuotaRaw, now = Date.now()) {
   };
 }
 
+function parseResetTimestampMs(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === 'string') {
+    if (/^\d+$/.test(value.trim())) {
+      const n = Number(value.trim());
+      return Number.isFinite(n) ? (n < 1e12 ? n * 1000 : n) : null;
+    }
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+/**
+ * Inspects unpruned quota models and providerQuota to find the latest bucket
+ * resetTime that has elapsed since `lastRefreshed` (plus a small clock-skew
+ * buffer). Requiring `resetMs > lastRefreshed` guarantees each boundary can
+ * trigger at most one rollover refresh.
+ */
+function findElapsedResetSinceLastRefresh(quotaModels, providerQuota, lastRefreshed, now = Date.now(), skewMs = 2000) {
+  if (!Number.isFinite(lastRefreshed) || lastRefreshed <= 0) return null;
+  let latest = null;
+  const consider = (resetTime) => {
+    const ms = parseResetTimestampMs(resetTime);
+    if (ms === null) return;
+    if (ms > lastRefreshed && now >= ms + skewMs && (latest === null || ms > latest)) {
+      latest = ms;
+    }
+  };
+  for (const q of Array.isArray(quotaModels) ? quotaModels : []) {
+    if (!q || typeof q !== 'object') continue;
+    consider(q.resetTime);
+    consider(q.windows?.fiveHour?.resetTime);
+    consider(q.windows?.weekly?.resetTime);
+  }
+  if (providerQuota && typeof providerQuota === 'object') {
+    for (const key of ['google', 'claude', 'argon']) {
+      consider(providerQuota[key]?.fiveHour?.resetTime);
+      consider(providerQuota[key]?.weekly?.resetTime);
+    }
+  }
+  return latest;
+}
+
 function getLocalDayStartMs(now) {
   const d = new Date(now);
   d.setHours(0, 0, 0, 0);
   return d.getTime();
+}
+
+const HEATMAP_WEEKS = 16;
+
+function formatLocalDayKey(ms) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function classifyModelProvider(model, modelLabel) {
+  const s = `${model || ''} ${modelLabel || ''}`;
+  if (/claude|opus|sonnet|haiku|gpt|openai|anthropic|\bo[134]\b/i.test(s)) return '3p';
+  return 'gemini';
+}
+
+function shortAccountLabel(email) {
+  if (!email) return 'Older / Unattributed';
+  const at = String(email).indexOf('@');
+  return at > 0 ? String(email).slice(0, at) : String(email);
 }
 
 function getCostPeriodStarts(now) {
@@ -1484,6 +1554,7 @@ function collectAllSessions(options = {}) {
 
   const runningByConv = new Map();
   const orphanRunning = [];
+  const turnsByConv = new Map();
   for (const proc of liveRunning) {
     if (proc.conversationId) {
       runningByConv.set(proc.conversationId, proc);
@@ -1662,6 +1733,9 @@ function collectAllSessions(options = {}) {
       ...(includeTurns ? { turns: parsed?.turns || [] } : {}),
     };
 
+    if (parsed?.turns && parsed.turns.length > 0) {
+      turnsByConv.set(id, parsed.turns);
+    }
     records.push(rec);
   }
 
@@ -1717,7 +1791,241 @@ function collectAllSessions(options = {}) {
     });
   }
 
-  return { sessions: records, runningSessions: liveRunning, orphanRunning };
+  return { sessions: records, runningSessions: liveRunning, orphanRunning, turnsByConv };
+}
+
+function buildUsageHeatmap({
+  eligibleSessions = [],
+  filteredSessions = [],
+  turnsByConv = new Map(),
+  accounts = [],
+  auth = null,
+  range = '24h',
+  now = Date.now(),
+  weeks = HEATMAP_WEEKS,
+} = {}) {
+  const todayStart = getLocalDayStartMs(now);
+  const todayKey = formatLocalDayKey(todayStart);
+  const todayDow = (new Date(todayStart).getDay() + 6) % 7; // 0 = Mon .. 6 = Sun
+  const curWeekMon = new Date(todayStart);
+  curWeekMon.setDate(curWeekMon.getDate() - todayDow);
+  const calStartDate = new Date(curWeekMon);
+  calStartDate.setDate(calStartDate.getDate() - (weeks - 1) * 7);
+  const calEndDate = new Date(curWeekMon);
+  calEndDate.setDate(calEndDate.getDate() + 6);
+  const calStartMs = calStartDate.getTime();
+  const calendarStart = formatLocalDayKey(calStartMs);
+  const calendarEnd = formatLocalDayKey(calEndDate.getTime());
+
+  const UNATTR = '__unattributed__';
+  const activeLower = auth?.activeEmail ? String(auth.activeEmail).toLowerCase() : null;
+
+  const modelMeta = new Map(); // key -> { key, label, provider, totalTokens }
+  const accountMeta = new Map(); // lowerKey -> { key, label, email, isActive, attributed }
+
+  const registerAccount = (rawEmail) => {
+    if (!rawEmail) {
+      if (!accountMeta.has(UNATTR)) {
+        accountMeta.set(UNATTR, {
+          key: UNATTR,
+          label: 'Unattributed',
+          email: null,
+          isActive: false,
+          attributed: false,
+        });
+      }
+      return UNATTR;
+    }
+    const lower = String(rawEmail).toLowerCase();
+    if (!accountMeta.has(lower)) {
+      accountMeta.set(lower, {
+        key: lower,
+        label: shortAccountLabel(rawEmail),
+        email: String(rawEmail),
+        isActive: Boolean(activeLower && lower === activeLower),
+        attributed: true,
+      });
+    }
+    return lower;
+  };
+
+  const registerModel = (rawModel, rawLabel) => {
+    const key = String(rawModel || rawLabel || 'unknown');
+    let entry = modelMeta.get(key);
+    if (!entry) {
+      const label = rawLabel || formatModelLabel(key);
+      entry = { key, label, provider: classifyModelProvider(key, label), totalTokens: 0 };
+      modelMeta.set(key, entry);
+    }
+    return entry;
+  };
+
+  if (auth?.activeEmail) registerAccount(auth.activeEmail);
+  for (const a of accounts) {
+    if (a?.email) registerAccount(a.email);
+  }
+
+  // 1. 16-week daily calendar aggregation across eligible sessions (independent of top 24h range)
+  const calBuckets = new Map();
+  const addCal = (dayKey, modelKey, modelLabel, acctKey, tokens, cost, turns) => {
+    if (tokens <= 0 && cost <= 0 && turns <= 0) return;
+    const m = registerModel(modelKey, modelLabel);
+    m.totalTokens += tokens;
+    const bk = `${dayKey}\0${m.key}\0${acctKey}`;
+    let cur = calBuckets.get(bk);
+    if (!cur) {
+      cur = { dayKey, modelKey: m.key, acctKey, tokens: 0, cost: 0, turns: 0 };
+      calBuckets.set(bk, cur);
+    }
+    cur.tokens += tokens;
+    cur.cost += cost;
+    cur.turns += turns;
+  };
+
+  for (const s of eligibleSessions) {
+    const acctKey = registerAccount(s.accountEmail);
+    const turns = (turnsByConv instanceof Map ? turnsByConv.get(s.conversationId) : null) || s.turns || [];
+    if (turns.length > 0) {
+      for (const t of turns) {
+        const ts = typeof t.createdAtMs === 'number' ? t.createdAtMs : s.lastActivityMs;
+        if (typeof ts !== 'number' || ts < calStartMs || ts > now + DAY_MS) continue;
+        const dayKey = formatLocalDayKey(ts);
+        const tokens = (t.totalPrompt || 0) + (t.outputTokens || 0);
+        const cost = typeof t.estimatedCostUsd === 'number' ? t.estimatedCostUsd : 0;
+        addCal(dayKey, t.model, t.modelLabel, acctKey, tokens, cost, 1);
+      }
+    } else if (
+      typeof s.lastActivityMs === 'number' &&
+      s.lastActivityMs >= calStartMs &&
+      ((s.totalPrompt || 0) > 0 || (s.totalOutput || 0) > 0 || (s.turnsCount || 0) > 0)
+    ) {
+      const dayKey = formatLocalDayKey(s.lastActivityMs);
+      addCal(
+        dayKey,
+        s.model || 'unknown',
+        s.modelLabel || 'Unknown',
+        acctKey,
+        (s.totalPrompt || 0) + (s.totalOutput || 0),
+        s.estimatedCostUsd || 0,
+        s.turnsCount || 1
+      );
+    }
+  }
+
+  // 2. Account x Model matrix aggregation respecting active range / filters
+  const periodStarts = getCostPeriodStarts(now);
+  const windowKey = rangeCostWindow(range);
+  const windowStartMs = windowKey ? periodStarts[windowKey] : null;
+  const matBuckets = new Map();
+  let unattributedSessions = 0;
+
+  const addMat = (modelKey, modelLabel, acctKey, tokens, cost, turns) => {
+    if (tokens <= 0 && cost <= 0 && turns <= 0) return;
+    const m = registerModel(modelKey, modelLabel);
+    if (m.totalTokens === 0) m.totalTokens += tokens;
+    const bk = `${m.key}\0${acctKey}`;
+    let cur = matBuckets.get(bk);
+    if (!cur) {
+      cur = { modelKey: m.key, acctKey, tokens: 0, cost: 0, turns: 0 };
+      matBuckets.set(bk, cur);
+    }
+    cur.tokens += tokens;
+    cur.cost += cost;
+    cur.turns += turns;
+  };
+
+  for (const s of filteredSessions) {
+    const hasUsage = (s.totalPrompt || 0) > 0 || (s.totalOutput || 0) > 0 || (s.turnsCount || 0) > 0;
+    const acctKey = registerAccount(s.accountEmail);
+    const turns = (turnsByConv instanceof Map ? turnsByConv.get(s.conversationId) : null) || s.turns || [];
+    let contributed = false;
+    const recordMat = (modelKey, modelLabel, tokens, cost, turnCnt) => {
+      if (tokens <= 0 && cost <= 0 && turnCnt <= 0) return;
+      addMat(modelKey, modelLabel, acctKey, tokens, cost, turnCnt);
+      contributed = true;
+    };
+    if (turns.length > 0) {
+      for (const t of turns) {
+        const ts = typeof t.createdAtMs === 'number' ? t.createdAtMs : s.lastActivityMs;
+        if (windowStartMs !== null && (typeof ts !== 'number' || ts < windowStartMs)) continue;
+        const tokens = (t.totalPrompt || 0) + (t.outputTokens || 0);
+        const cost = typeof t.estimatedCostUsd === 'number' ? t.estimatedCostUsd : 0;
+        recordMat(t.model, t.modelLabel, tokens, cost, 1);
+      }
+    } else if (Array.isArray(s.byModel) && s.byModel.length > 0) {
+      for (const m of s.byModel) {
+        recordMat(
+          m.model,
+          m.modelLabel,
+          (m.totalPrompt || 0) + (m.output || 0),
+          m.estimatedCostUsd || 0,
+          m.turns || 0
+        );
+      }
+    } else if (hasUsage) {
+      recordMat(
+        s.model || 'unknown',
+        s.modelLabel || 'Unknown',
+        (s.totalPrompt || 0) + (s.totalOutput || 0),
+        s.estimatedCostUsd || 0,
+        s.turnsCount || 1
+      );
+    }
+    if (!s.accountEmail && contributed) unattributedSessions += 1;
+  }
+
+  const usedAccounts = new Set();
+  for (const b of calBuckets.values()) usedAccounts.add(b.acctKey);
+  for (const b of matBuckets.values()) usedAccounts.add(b.acctKey);
+
+  const orderedAccounts = Array.from(accountMeta.values())
+    .filter(a => a.attributed || usedAccounts.has(a.key))
+    .sort((a, b) => {
+      if (a.attributed !== b.attributed) return a.attributed ? -1 : 1;
+      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+      return a.label.localeCompare(b.label);
+    });
+  const acctIdxMap = new Map(orderedAccounts.map((a, i) => [a.key, i]));
+
+  const orderedModels = Array.from(modelMeta.values())
+    .sort((a, b) => b.totalTokens - a.totalTokens || a.label.localeCompare(b.label))
+    .map(({ key, label, provider }) => ({ key, label, provider }));
+  const modelIdxMap = new Map(orderedModels.map((m, i) => [m.key, i]));
+
+  const roundUsd = (v) => Math.round((v || 0) * 1e6) / 1e6;
+
+  const calendarCells = Array.from(calBuckets.values())
+    .sort((a, b) => a.dayKey.localeCompare(b.dayKey))
+    .map(b => [
+      b.dayKey,
+      modelIdxMap.get(b.modelKey),
+      acctIdxMap.get(b.acctKey),
+      b.tokens,
+      roundUsd(b.cost),
+      b.turns,
+    ]);
+
+  const matrixCells = Array.from(matBuckets.values())
+    .map(b => [
+      modelIdxMap.get(b.modelKey),
+      acctIdxMap.get(b.acctKey),
+      b.tokens,
+      roundUsd(b.cost),
+      b.turns,
+    ]);
+
+  return {
+    weeks,
+    range,
+    todayKey,
+    calendarStart,
+    calendarEnd,
+    unattributedSessions,
+    models: orderedModels,
+    accounts: orderedAccounts,
+    calendarCells,
+    matrixCells,
+  };
 }
 
 function aggregateSummary(sessions, totalSessionsAll, runningSessions) {
@@ -1849,7 +2157,7 @@ async function buildPanelOverview(options = {}) {
     quotaModels = await quotaFetcher();
   } else {
     const liveTok = readToken({ roots: [baseDir] });
-    quotaModels = await getQuota({ fast: true, roots: [baseDir], tokenReader: () => liveTok }).catch(() => []);
+    quotaModels = await getQuota({ fast: true, roots: [baseDir], tokenReader: () => liveTok, manualRefresh: isManualQuotaRefresh({ settingsPath: path.join(baseDir, SETTINGS_FILE) }) }).catch(() => []);
     if (liveTok) {
       cachedPayload = readCachePayload(liveTok) || null;
     } else if (auth.loggedIn && auth.activeEmail) {
@@ -1874,6 +2182,14 @@ async function buildPanelOverview(options = {}) {
   const quota = buildQuotaOverview(effectiveQuotaModels, effectiveProviderQuota, now);
   quota.tier = cachedPayload?.tier || activeAccountBucket?.tier || null;
   quota.lastRefreshed = cachedPayload?.lastRefreshed || activeAccountBucket?.lastRefreshed || null;
+  const elapsedResetAt = findElapsedResetSinceLastRefresh(
+    effectiveQuotaModels,
+    effectiveProviderQuota,
+    quota.lastRefreshed,
+    now
+  );
+  quota.windowExpiredSinceLastRefresh = Boolean(elapsedResetAt);
+  quota.elapsedResetAt = elapsedResetAt;
 
   const accounts = Object.values(accountStore.accounts || {})
     .sort((a, b) => {
@@ -1889,7 +2205,7 @@ async function buildPanelOverview(options = {}) {
       quota: buildQuotaOverview(acc.data || [], acc.providerQuota || null, now),
     }));
 
-  const { sessions: allSessions, runningSessions: liveRunning } = collectAllSessions({
+  const { sessions: allSessions, runningSessions: liveRunning, turnsByConv } = collectAllSessions({
     rootDir: baseDir,
     now,
     transcriptCache,
@@ -1941,6 +2257,15 @@ async function buildPanelOverview(options = {}) {
   summary.hiddenEmptyCount = hiddenEmptyCount;
   summary.archivedCount = archivedCount;
   summary.cost = buildCostSummary(sorted, eligibleSessions, range);
+  const heatmap = buildUsageHeatmap({
+    eligibleSessions,
+    filteredSessions: sorted,
+    turnsByConv,
+    accounts,
+    auth,
+    range,
+    now,
+  });
 
   const syncScriptPath = resolveSyncScriptPath();
   const syncBridgeAvailable = fs.existsSync(syncScriptPath);
@@ -1954,6 +2279,7 @@ async function buildPanelOverview(options = {}) {
       activeEmail: auth.activeEmail,
       expiry: auth.expiry,
       expired: auth.expired,
+      hasRefreshToken: Boolean(auth.hasRefreshToken),
       sourceFormat: auth.sourceFormat,
       accountSwitched: auth.accountSwitched,
       switchedAt: auth.switchedAt,
@@ -1962,6 +2288,7 @@ async function buildPanelOverview(options = {}) {
     quota,
     accounts,
     summary,
+    heatmap,
     sessions: sorted,
   };
 }
@@ -2032,8 +2359,12 @@ module.exports = {
   readSpeedCacheForConversation,
   resolveSessionSpeed,
   buildQuotaOverview,
+  findElapsedResetSinceLastRefresh,
   matchesTimeRange,
   sortSessions,
+  formatLocalDayKey,
+  classifyModelProvider,
+  buildUsageHeatmap,
   collectAllSessions,
   aggregateSummary,
   buildPanelOverview,

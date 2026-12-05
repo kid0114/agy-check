@@ -254,7 +254,7 @@ function getHelpText() {
     '  account [list|save|switch|sign-in|remove]  Manage saved agy credentials in OS keyring (local only)',
     '  run [--owned-surface] [--] [agy args...]   Launch agy under cross-terminal managed supervisor (in-place restart)',
     '  managed [list|replace|stop|close] [--json] Inspect or control managed agy sessions',
-    '  sync [--apply]                     Preview (default --dry-run) or execute agy-sync-keychain.sh',
+    '  sync [--apply]                     Preview (default --dry-run) or execute the account sync script (AGY_SYNC_SCRIPT)',
     '  config                             Launch the HUD configuration wizard',
     '  update                             Self-update agy-check runtime',
     '',
@@ -351,6 +351,11 @@ async function runPanelCli(argv = process.argv.slice(2)) {
 
   if (command === 'panel' || command === 'web' || command === 'serve') {
     if (args[0] === 'handoff') {
+      if (flags.auto) {
+        const { maybeAutoHandoffEndpoint } = require('./conversation-ops.js');
+        maybeAutoHandoffEndpoint({ skipNonInteractive: true });
+        return 0;
+      }
       const { handoffEndpoint } = require('./conversation-ops.js');
       const res = handoffEndpoint();
       if (!res.ok) {
@@ -431,11 +436,26 @@ async function runPanelCli(argv = process.argv.slice(2)) {
       openBrowserUrl(info.url);
     }
     await new Promise(resolve => {
+      let stopping = false;
       const stop = () => {
-        panel.close().then(resolve);
+        if (stopping) {
+          process.exit(1);
+          return;
+        }
+        stopping = true;
+        const forceExit = setTimeout(() => process.exit(1), 2500);
+        forceExit.unref?.();
+        panel.close()
+          .catch(() => {})
+          .finally(() => {
+            clearTimeout(forceExit);
+            process.removeListener('SIGINT', stop);
+            process.removeListener('SIGTERM', stop);
+            resolve();
+          });
       };
-      process.once('SIGINT', stop);
-      process.once('SIGTERM', stop);
+      process.on('SIGINT', stop);
+      process.on('SIGTERM', stop);
     });
     return 0;
   }

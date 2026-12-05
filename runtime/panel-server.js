@@ -5,7 +5,7 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const { resolveAntigravityPath } = require('./paths.js');
 const { refreshQuotaNow } = require('./quota.js');
 const { buildPanelOverview, getSessionDetail, renameConversationTitle, collectAllSessions } = require('./panel-data.js');
@@ -21,6 +21,7 @@ const {
 } = require('./account-vault.js');
 const { getLiveEndpoints, describeOps, setConversationsArchived, deleteConversations } = require('./conversation-ops.js');
 const { renderPanelHtml, renderPairingHtml } = require('./panel-ui.js');
+const { isManualQuotaRefresh, SETTINGS_FILE } = require('./quota-mode.js');
 
 const DEFAULT_HOST = '127.0.0.1';
 const LAN_HOST = '0.0.0.0';
@@ -33,6 +34,8 @@ const VAULT_CACHE_TTL_MS = 2500;
 const OVERVIEW_CACHE_TTL_MS = 2000;
 const SSE_HEARTBEAT_MS = 20000;
 const QUOTA_AUTO_REFRESH_MS = 3 * 60 * 1000;
+const QUOTA_RETRY_BACKOFF_MS = [30_000, 60_000, QUOTA_AUTO_REFRESH_MS];
+const EXPIRED_REFRESH_BACKOFF_MS = [30_000, 120_000, 600_000, 1_800_000];
 const SESSION_COOKIE = 'agy_check_session';
 const DEVICE_ACCESS_MS = 30 * 24 * 60 * 60 * 1000;
 const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
@@ -92,7 +95,7 @@ function writeLanSettings(rootDir, settings) {
 }
 
 /**
- * Saves extra networks (IPv4 CIDRs, e.g. a VPN overlay) that phones may use besides Wi-Fi/Ethernet.
+ * Saves extra networks (IPv4 CIDRs, e.g. a TUN overlay) that phones may use besides Wi-Fi/Ethernet.
  * Returns the saved list, or throws on an invalid entry. An empty list keeps Wi-Fi/Ethernet only.
  */
 function setLanNetworks(rootDir, networks) {
@@ -229,7 +232,10 @@ async function ensurePanelRunning(options = {}) {
     return { ok: true, alreadyRunning: true, pid: rec?.pid || null, port, url, lan, lanUrls: withLanUrls(lan) };
   }
   if (needsRestart) {
-    await stopPanelDaemon({ rootDir });
+    const stopRes = await stopPanelDaemon({ rootDir, port });
+    if (!stopRes.stopped && stopRes.reason === 'still_alive') {
+      return { ok: false, alreadyRunning: false, pid: stopRes.pid || null, port, url, lan: false, lanUrls: [], error: 'Existing panel daemon did not stop cleanly' };
+    }
   }
 
   const cliArgs = [cliScriptPath, 'panel', '--port', String(port)];
@@ -261,31 +267,147 @@ async function ensurePanelRunning(options = {}) {
   return { ok: false, alreadyRunning: false, pid: child.pid || null, port, url, lan: false, lanUrls: [], error: 'Timed out waiting for panel server to become healthy' };
 }
 
+function defaultIsPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function defaultProcessCommand(pid) {
+  if (process.platform === 'win32') return null;
+  try {
+    const out = execFileSync('/bin/ps', ['-o', 'command=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 1500,
+      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultListenerPid(port) {
+  if (process.platform === 'win32' || !Number.isInteger(port) || port <= 0) return null;
+  try {
+    const out = execFileSync('/usr/sbin/lsof', ['-nP', '-t', `-iTCP:${port}`, '-sTCP:LISTEN'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const pid = Number.parseInt(out.split(/\s+/)[0], 10);
+    return Number.isInteger(pid) && pid > 1 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function isPanelDaemonCommand(cmd) {
+  if (!cmd || typeof cmd !== 'string') return false;
+  return /(?:agy-check|agy-hud|panel-server)(?:\.js)?\b/i.test(cmd);
+}
+
+async function waitForPidExit(pid, isPidAliveFn, timeoutMs, pollMs = 50) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAliveFn(pid)) return true;
+    await new Promise(r => setTimeout(r, pollMs));
+  }
+  return !isPidAliveFn(pid);
+}
+
 async function stopPanelDaemon(options = {}) {
   const rootDir = options.rootDir || resolveAntigravityPath('');
-  const rec = readPanelPidRecord(rootDir);
-  if (!rec || !rec.pid) {
-    return { stopped: false, pid: null, reason: 'not_running' };
-  }
-  try {
-    process.kill(rec.pid, 'SIGTERM');
-  } catch (err) {
-    removePanelPidRecord(rec.pid, rootDir);
-    return { stopped: false, pid: rec.pid, reason: err.code === 'ESRCH' ? 'stale_pid_cleaned' : err.message };
-  }
+  const deps = options.deps || {};
+  const isPidAliveFn = deps.isPidAlive || defaultIsPidAlive;
+  const killFn = deps.kill || ((pid, sig) => process.kill(pid, sig));
+  const processCommandFn = deps.processCommand || defaultProcessCommand;
+  const listenerPidFn = deps.listenerPid || defaultListenerPid;
+  const termWaitMs = Number.isFinite(deps.termWaitMs) ? deps.termWaitMs : 1500;
+  const killWaitMs = Number.isFinite(deps.killWaitMs) ? deps.killWaitMs : 600;
+  const pollMs = Number.isFinite(deps.pollMs) ? deps.pollMs : 50;
 
-  const deadline = Date.now() + 1500;
-  while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, 60));
-    try {
-      process.kill(rec.pid, 0);
-    } catch {
-      removePanelPidRecord(rec.pid, rootDir);
-      return { stopped: true, pid: rec.pid, port: rec.port || null, reason: 'stopped' };
+  const rec = readPanelPidRecord(rootDir);
+  let targetPid = rec?.pid || null;
+  let targetPort = rec?.port || (Number.isInteger(options.port) ? options.port : null);
+  let fromPidRecord = Boolean(targetPid);
+
+  // If the PID record is missing or stale, fall back to the active listener
+  // ONLY when a port was explicitly passed and its process is verified to be agy-check.
+  if ((!targetPid || !isPidAliveFn(targetPid)) && Number.isInteger(options.port) && options.port > 0) {
+    if (targetPid && !isPidAliveFn(targetPid)) {
+      removePanelPidRecord(targetPid, rootDir);
+      targetPid = null;
+      fromPidRecord = false;
+    }
+    const lp = listenerPidFn(options.port);
+    if (lp && lp !== process.pid && isPanelDaemonCommand(processCommandFn(lp))) {
+      targetPid = lp;
+      targetPort = options.port;
+      fromPidRecord = false;
     }
   }
-  removePanelPidRecord(rec.pid, rootDir);
-  return { stopped: true, pid: rec.pid, port: rec.port || null, reason: 'signal_sent' };
+
+  if (!targetPid) {
+    return { stopped: false, pid: null, reason: 'not_running' };
+  }
+
+  if (!isPidAliveFn(targetPid)) {
+    if (fromPidRecord) removePanelPidRecord(targetPid, rootDir);
+    return { stopped: false, pid: targetPid, reason: 'stale_pid_cleaned' };
+  }
+
+  // Guard against macOS/Unix PID reuse before signalling.
+  const cmdBefore = processCommandFn(targetPid);
+  if (cmdBefore !== null && !isPanelDaemonCommand(cmdBefore)) {
+    if (fromPidRecord) removePanelPidRecord(targetPid, rootDir);
+    return { stopped: false, pid: targetPid, reason: 'pid_reused_cleaned' };
+  }
+
+  try {
+    killFn(targetPid, 'SIGTERM');
+  } catch (err) {
+    if (err && err.code === 'ESRCH') {
+      if (fromPidRecord) removePanelPidRecord(targetPid, rootDir);
+      return { stopped: false, pid: targetPid, reason: 'stale_pid_cleaned' };
+    }
+    return { stopped: false, pid: targetPid, port: targetPort, reason: err?.message || 'signal_failed' };
+  }
+
+  if (await waitForPidExit(targetPid, isPidAliveFn, termWaitMs, pollMs)) {
+    if (fromPidRecord) removePanelPidRecord(targetPid, rootDir);
+    return { stopped: true, pid: targetPid, port: targetPort, reason: 'stopped' };
+  }
+
+  // Re-verify process identity before escalating to SIGKILL.
+  const cmdBeforeKill = processCommandFn(targetPid);
+  if (cmdBeforeKill !== null && !isPanelDaemonCommand(cmdBeforeKill)) {
+    if (fromPidRecord) removePanelPidRecord(targetPid, rootDir);
+    return { stopped: false, pid: targetPid, port: targetPort, reason: 'pid_reused_cleaned' };
+  }
+
+  try {
+    killFn(targetPid, 'SIGKILL');
+  } catch (err) {
+    if (err && err.code === 'ESRCH') {
+      if (fromPidRecord) removePanelPidRecord(targetPid, rootDir);
+      return { stopped: true, pid: targetPid, port: targetPort, reason: 'stopped' };
+    }
+    return { stopped: false, pid: targetPid, port: targetPort, reason: err?.message || 'kill_failed' };
+  }
+
+  if (await waitForPidExit(targetPid, isPidAliveFn, killWaitMs, pollMs)) {
+    if (fromPidRecord) removePanelPidRecord(targetPid, rootDir);
+    return { stopped: true, pid: targetPid, port: targetPort, reason: 'killed' };
+  }
+
+  // Process is still alive: keep the PID record intact and report reality.
+  return { stopped: false, pid: targetPid, port: targetPort, reason: 'still_alive' };
 }
 
 function isLoopbackHost(headerVal) {
@@ -429,7 +551,25 @@ function computeOverviewDigest(overview) {
       providers: overview.quota?.providers,
       unavailableReason: overview.quota?.unavailableReason,
     },
+    accounts: (overview.accounts || []).map(a => ({
+      email: a.email,
+      active: Boolean(a.isActive),
+      ts: a.lastRefreshed || 0,
+      p: (a.quota?.providers || []).map(p => `${p.key}:${p.fiveHour?.percent ?? ''}/${p.weekly?.percent ?? ''}`),
+    })),
     summary: overview.summary,
+    heatmap: overview.heatmap
+      ? {
+          today: overview.heatmap.todayKey || null,
+          start: overview.heatmap.calendarStart || null,
+          end: overview.heatmap.calendarEnd || null,
+          unattr: overview.heatmap.unattributedSessions || 0,
+          m: (overview.heatmap.models || []).map(x => x.key),
+          a: (overview.heatmap.accounts || []).map(x => `${x.key}:${x.isActive ? 1 : 0}`),
+          cal: overview.heatmap.calendarCells || [],
+          mat: overview.heatmap.matrixCells || [],
+        }
+      : null,
     sessions: (overview.sessions || []).map(s => ({
       id: s.conversationId,
       title: s.title || '',
@@ -516,7 +656,10 @@ function createPanelServer(options = {}) {
   const summaryCache = {};
   const annotationsCache = {};
   const sseClients = new Set();
+  const sockets = new Set();
   const watchers = [];
+  let shuttingDown = false;
+  let closePromise = null;
   let debounceTimer = null;
   let throttleTimer = null;
   let lastBroadcastAt = 0;
@@ -526,6 +669,11 @@ function createPanelServer(options = {}) {
   let lastSeenAccountKey = null;
   let quotaRefreshing = false;
   let lastQuotaAutoAttemptAt = 0;
+  let quotaAutoFailures = 0;
+  let lastElapsedResetTriggerAt = 0;
+  let expiredRefreshFailures = 0;
+  let nextExpiredRefreshAt = 0;
+  let expiredRefreshBlockedKey = null;
   let pendingExpiredRefresh = null;
   let syncInProgress = false;
   const pollIntervalMs = Number.isInteger(options.pollIntervalMs) && options.pollIntervalMs > 0
@@ -537,8 +685,90 @@ function createPanelServer(options = {}) {
   const quotaAutoRefreshMs = Number.isInteger(options.quotaAutoRefreshMs)
     ? options.quotaAutoRefreshMs
     : QUOTA_AUTO_REFRESH_MS;
-  const quotaAutoEnabled = quotaAutoRefreshMs > 0 && (!options.dataOptions?.quotaFetcher || Boolean(options.quotaRefresher));
+  const retryBackoffMs = Array.isArray(options.retryBackoffMs) && options.retryBackoffMs.length > 0
+    ? options.retryBackoffMs
+    : QUOTA_RETRY_BACKOFF_MS;
+  const expiredBackoffMs = Array.isArray(options.expiredBackoffMs) && options.expiredBackoffMs.length > 0
+    ? options.expiredBackoffMs
+    : EXPIRED_REFRESH_BACKOFF_MS;
+  const resolvedAuthOptions = options.authOptions || options.dataOptions?.authOptions || {};
+  const quotaModeOptions = options.quotaModeOptions || { settingsPath: path.join(rootDir, SETTINGS_FILE) };
+  const quotaAutoEnabled = quotaAutoRefreshMs > 0 && (
+    !options.dataOptions?.quotaFetcher ||
+    Boolean(options.quotaRefresher) ||
+    Boolean(options.vaultExpiredRefresher)
+  );
   const runQuotaRefresh = () => (options.quotaRefresher ? options.quotaRefresher() : refreshQuotaNow({ roots: [rootDir] }));
+  const canRecoverExpiredToken = (auth) => Boolean(
+    auth &&
+    auth.loggedIn &&
+    auth.hasRefreshToken &&
+    auth.activeEmail &&
+    options.enableExpiredAutoRefresh !== false &&
+    (!options.quotaRefresher || Boolean(options.vaultExpiredRefresher))
+  );
+  const runExpiredTokenRecovery = (auth, { persistToVault = 'if_saved' } = {}) => {
+    if (syncInProgress) {
+      return Promise.resolve({ ok: false, recovered: false, reason: 'sync_in_progress' });
+    }
+    if (pendingExpiredRefresh) {
+      return pendingExpiredRefresh;
+    }
+    const acctKey = `${auth?.activeEmail || ''}:${auth?.tokenHash || ''}`;
+    if (!auth?.loggedIn || !auth.activeEmail) {
+      return Promise.resolve({ ok: false, recovered: false, reason: 'no_token' });
+    }
+    if (!auth.hasRefreshToken) {
+      expiredRefreshBlockedKey = acctKey;
+      return Promise.resolve({ ok: false, recovered: false, reason: 'no_refresh_token' });
+    }
+    const expectedGen = readVaultMeta(rootDir).activationGen;
+    const expiredRefresher = options.vaultExpiredRefresher || ((email, opts) => refreshExpiredActiveAccount(email, {
+      rootDir,
+      quotaRefresher: options.quotaRefresher,
+      ...vaultOpts,
+      ...opts,
+    }));
+    const job = Promise.resolve()
+      .then(() => expiredRefresher(auth.activeEmail, { expectedGen, persistToVault }))
+      .then((r) => {
+        if (r && (r.refreshed || r.alreadyFresh)) {
+          expiredRefreshFailures = 0;
+          nextExpiredRefreshAt = 0;
+          expiredRefreshBlockedKey = null;
+          if (r.quotaRefreshed) {
+            quotaAutoFailures = 0;
+            return { ...r, ok: true, recovered: true, reason: null };
+          }
+          quotaAutoFailures += 1;
+          return { ...r, ok: false, recovered: true, reason: r.quotaReason || 'quota_fetch_failed' };
+        }
+        if (r && r.skipped === 'no_refresh_token') {
+          expiredRefreshBlockedKey = acctKey;
+          return { ...r, ok: false, recovered: false, reason: 'no_refresh_token' };
+        }
+        if (r && (r.skipped === 'superseded' || r.skipped === 'superseded_generation' || r.skipped === 'superseded_after_run')) {
+          return { ...r, ok: false, recovered: false, reason: r.skipped };
+        }
+        expiredRefreshFailures += 1;
+        const delay = expiredBackoffMs[Math.min(expiredRefreshFailures - 1, expiredBackoffMs.length - 1)];
+        nextExpiredRefreshAt = Date.now() + delay;
+        return { ...(r || {}), ok: false, recovered: false, reason: r?.reason || r?.skipped || 'expired_token' };
+      })
+      .catch((err) => {
+        expiredRefreshFailures += 1;
+        const delay = expiredBackoffMs[Math.min(expiredRefreshFailures - 1, expiredBackoffMs.length - 1)];
+        nextExpiredRefreshAt = Date.now() + delay;
+        return { ok: false, recovered: false, reason: err?.message || 'expired_token' };
+      })
+      .finally(() => {
+        if (pendingExpiredRefresh === job) pendingExpiredRefresh = null;
+        invalidateLiveCaches({ vault: true });
+        scheduleBroadcast(true);
+      });
+    pendingExpiredRefresh = job;
+    return job;
+  };
 
   // Short-TTL caches to eliminate redundant synchronous `lsof` / `ps` / `security` subprocess
   // stalls across watcher broadcasts and immediate browser `/api/overview` refetches.
@@ -611,18 +841,31 @@ function createPanelServer(options = {}) {
     try {
       const auth = inspectLiveAuth({
         rootDir,
-        ...(options.authOptions || {}),
+        ...resolvedAuthOptions,
       });
       const acctKey = `${auth.activeEmail || ''}:${auth.tokenHash || ''}`;
-      if (lastSeenAccountKey !== null && acctKey !== lastSeenAccountKey && auth.loggedIn && !auth.expired && !quotaRefreshing) {
-        quotaRefreshing = true;
-        lastQuotaAutoAttemptAt = Date.now();
-        runQuotaRefresh()
-          .catch(() => null)
-          .finally(() => {
-            quotaRefreshing = false;
-            scheduleBroadcast(true);
-          });
+      if (lastSeenAccountKey !== null && acctKey !== lastSeenAccountKey) {
+        quotaAutoFailures = 0;
+        lastElapsedResetTriggerAt = 0;
+        expiredRefreshFailures = 0;
+        nextExpiredRefreshAt = 0;
+        expiredRefreshBlockedKey = null;
+        // Manual mode: a token rotation of the same account must not trigger a request.
+        const accountEmailChanged = String(acctKey).split(':')[0] !== String(lastSeenAccountKey).split(':')[0];
+        if (auth.loggedIn && !auth.expired && !quotaRefreshing && !syncInProgress && (!isManualQuotaRefresh(quotaModeOptions) || accountEmailChanged)) {
+          quotaRefreshing = true;
+          lastQuotaAutoAttemptAt = Date.now();
+          runQuotaRefresh()
+            .then((res) => {
+              if (res && res.ok !== false && !res.error) quotaAutoFailures = 0;
+              else quotaAutoFailures += 1;
+            })
+            .catch(() => { quotaAutoFailures += 1; })
+            .finally(() => {
+              quotaRefreshing = false;
+              scheduleBroadcast(true);
+            });
+        }
       }
       lastSeenAccountKey = acctKey;
 
@@ -634,18 +877,46 @@ function createPanelServer(options = {}) {
       } catch {}
 
       // Gently refresh cloud quota in the background while at least one browser is connected.
-      if (sseClients.size > 0 && quotaAutoEnabled && auth.loggedIn && !auth.expired && !quotaRefreshing) {
+      if (sseClients.size > 0 && quotaAutoEnabled && !isManualQuotaRefresh(quotaModeOptions) && auth.loggedIn && !syncInProgress) {
         const now = Date.now();
-        const quotaAge = overview.quota?.lastRefreshed ? (now - overview.quota.lastRefreshed) : Infinity;
-        if (quotaAge >= quotaAutoRefreshMs && now - lastQuotaAutoAttemptAt >= quotaAutoRefreshMs) {
-          quotaRefreshing = true;
-          lastQuotaAutoAttemptAt = now;
-          runQuotaRefresh()
-            .catch(() => null)
-            .finally(() => {
-              quotaRefreshing = false;
-              scheduleBroadcast(true);
-            });
+        if (auth.expired) {
+          if (
+            canRecoverExpiredToken(auth) &&
+            !pendingExpiredRefresh &&
+            !quotaRefreshing &&
+            expiredRefreshBlockedKey !== acctKey &&
+            now >= nextExpiredRefreshAt
+          ) {
+            runExpiredTokenRecovery(auth, { persistToVault: 'if_saved' }).catch(() => null);
+          }
+        } else if (!quotaRefreshing && !pendingExpiredRefresh) {
+          const quotaAge = overview.quota?.lastRefreshed ? (now - overview.quota.lastRefreshed) : Infinity;
+          const retryWait = quotaAutoFailures > 0
+            ? retryBackoffMs[Math.min(quotaAutoFailures - 1, retryBackoffMs.length - 1)]
+            : quotaAutoRefreshMs;
+          const elapsedResetAt = overview.quota?.elapsedResetAt || 0;
+          const resetDue = Boolean(elapsedResetAt && elapsedResetAt !== lastElapsedResetTriggerAt);
+          const staleEligible = quotaAge >= quotaAutoRefreshMs && (now - lastQuotaAutoAttemptAt >= retryWait);
+          const resetEligible = resetDue && (now - lastQuotaAutoAttemptAt >= (quotaAutoFailures > 0 ? retryWait : 5000));
+          if (staleEligible || resetEligible) {
+            quotaRefreshing = true;
+            lastQuotaAutoAttemptAt = now;
+            const triggeredResetAt = resetEligible ? elapsedResetAt : 0;
+            runQuotaRefresh()
+              .then((res) => {
+                if (res && res.ok !== false && !res.error) {
+                  quotaAutoFailures = 0;
+                  if (triggeredResetAt) lastElapsedResetTriggerAt = triggeredResetAt;
+                } else {
+                  quotaAutoFailures += 1;
+                }
+              })
+              .catch(() => { quotaAutoFailures += 1; })
+              .finally(() => {
+                quotaRefreshing = false;
+                scheduleBroadcast(true);
+              });
+          }
         }
       }
 
@@ -791,6 +1062,15 @@ function createPanelServer(options = {}) {
   };
 
   const server = http.createServer(async (req, res) => {
+    if (shuttingDown) {
+      res.writeHead(503, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Connection': 'close',
+      });
+      res.end(JSON.stringify({ error: 'Panel server is shutting down' }));
+      return;
+    }
     const reqUrl = new URL(req.url || '/', `http://${DEFAULT_HOST}:${port}`);
     const pathname = reqUrl.pathname;
     const local = isLocalClient(req);
@@ -895,7 +1175,7 @@ function createPanelServer(options = {}) {
           sendJson(res, 200, cached.payload);
           return;
         }
-        const liveAuth = inspectLiveAuth({ rootDir, ...(options.authOptions || {}) });
+        const liveAuth = inspectLiveAuth({ rootDir, ...resolvedAuthOptions });
         const runningNow = getCachedRunningSessions(liveAuth);
         const overview = await buildPanelOverview({
           ...dataOpts,
@@ -1041,8 +1321,38 @@ function createPanelServer(options = {}) {
           sendJson(res, 403, { error: 'Forbidden origin' });
           return;
         }
-        const refresher = options.quotaRefresher || (() => refreshQuotaNow({ roots: [rootDir] }));
-        const result = await refresher();
+        if (syncInProgress) {
+          sendJson(res, 409, { ok: false, reason: 'sync_in_progress' });
+          return;
+        }
+        if (pendingExpiredRefresh) {
+          const shared = await pendingExpiredRefresh;
+          sendJson(res, 200, shared || { ok: false, reason: 'expired_token' });
+          return;
+        }
+        const liveAuth = inspectLiveAuth({ rootDir, ...resolvedAuthOptions });
+        let result;
+        if (liveAuth.loggedIn && liveAuth.expired && (!options.quotaRefresher || Boolean(options.vaultExpiredRefresher))) {
+          if (canRecoverExpiredToken(liveAuth)) {
+            result = await runExpiredTokenRecovery(liveAuth, { persistToVault: 'if_saved' });
+          } else {
+            result = { ok: false, reason: liveAuth.hasRefreshToken ? 'expired_token' : 'no_refresh_token' };
+          }
+        } else {
+          result = await runQuotaRefresh();
+          if (
+            result &&
+            result.ok === false &&
+            (result.reason === 'expired_token' || result.reason === 'auth_failed') &&
+            canRecoverExpiredToken(liveAuth)
+          ) {
+            result = await runExpiredTokenRecovery(liveAuth, { persistToVault: 'if_saved' });
+          }
+        }
+        if (result && result.ok !== false && !result.error) {
+          quotaAutoFailures = 0;
+        }
+        invalidateLiveCaches({ vault: true });
         scheduleBroadcast(true);
         sendJson(res, 200, result);
         return;
@@ -1178,9 +1488,15 @@ function createPanelServer(options = {}) {
     }
   });
 
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+
   server.on('close', () => {
     for (const client of sseClients) {
       try { client.end(); } catch {}
+      try { client.socket?.destroy(); } catch {}
     }
     sseClients.clear();
     stopWatchers();
@@ -1207,7 +1523,51 @@ function createPanelServer(options = {}) {
         resolve({ host, port: actualPort, url: `http://${DEFAULT_HOST}:${actualPort}`, lan });
       });
     }),
-    close: () => new Promise(resolve => server.close(() => resolve())),
+    close: () => {
+      if (closePromise) return closePromise;
+      shuttingDown = true;
+      stopWatchers();
+      for (const client of sseClients) {
+        try { client.end(); } catch {}
+        try { client.socket?.destroy(); } catch {}
+      }
+      sseClients.clear();
+      closePromise = new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(forceTimer);
+          if (port > 0) {
+            removePanelPidRecord(process.pid, rootDir);
+          }
+          resolve();
+        };
+        const forceTimer = setTimeout(() => {
+          for (const s of sockets) {
+            try { s.destroy(); } catch {}
+          }
+          finish();
+        }, 500);
+        if (typeof forceTimer.unref === 'function') forceTimer.unref();
+        try {
+          server.close(() => finish());
+        } catch {
+          finish();
+          return;
+        }
+        try {
+          if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+        } catch {}
+        try {
+          if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        } catch {}
+        for (const s of sockets) {
+          try { s.destroy(); } catch {}
+        }
+      });
+      return closePromise;
+    },
   };
 }
 
