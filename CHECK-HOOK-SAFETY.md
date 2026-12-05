@@ -49,7 +49,7 @@ This creates an isolated agy data directory, stubs panel actions, deliberately f
 - a second intentional `/check` executes once;
 - no additional planner responses for either `/check`.
 
-A separate live PTY check on agy 1.5.21 exercised this same sequence while a managed `sleep` background task remained running. It passed; the test task was cleaned up afterwards. No GPU/session-management operations were used by these tests.
+A separate live PTY check on agy 1.5.21 exercised this same sequence while a managed `sleep` background task remained running. It passed; the test task was cleaned up afterwards.
 
 ## Boundaries and recovery
 
@@ -57,4 +57,4 @@ This is defensive containment of repeated hook execution, not proof that agy's u
 
 If that occurs, cancel the turn, set `enabled: false` on the `agy-check-slash-command` entry in `hooks.json`, and restart only the affected agy process if its configuration is cached. Use `agy-check` directly from a terminal while investigating. Do not remove claim files to retry an old invocation; issue a fresh command after the failure is understood.
 
-The patch does not rewrite conversation history, compact sessions, stop background jobs, change GPU allocations or modify text encoding. It preserves existing UTF-8 handling.
+The patch does not rewrite conversation history, compact sessions, stop background jobs or modify text encoding. It preserves existing UTF-8 handling.
