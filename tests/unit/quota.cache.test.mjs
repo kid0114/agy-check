@@ -283,27 +283,60 @@ describe('quota / cache', () => {
     });
 
     test('writeCache preserves existing provider quota when new response omits a provider', () => {
-      const { readCachePayload } = quotaModule;
+      const { readCachePayload, mergeProviderQuota } = quotaModule;
       const previousCache = fs.existsSync(CACHE_PATH) ? fs.readFileSync(CACHE_PATH, 'utf8') : null;
       try {
         fs.rmSync(CACHE_PATH, { force: true });
+        const future5h = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+        const futureWk = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
+        const past5h = new Date(Date.now() - 3600 * 1000).toISOString();
         const data = [{ id: 'm', remainingFraction: 0.5, resetTime: null, windows: {} }];
         const fullProviderQuota = {
-          google: { weekly: { remainingFraction: 0.9, resetTime: '2026-09-10T00:00:00Z' } },
-          claude: { weekly: { remainingFraction: 0.8, resetTime: '2026-09-10T00:00:00Z' } },
+          google: { weekly: { remainingFraction: 0.9, resetTime: futureWk } },
+          claude: {
+            fiveHour: { remainingFraction: 0.4, resetTime: future5h },
+            weekly: { remainingFraction: 0.8, resetTime: futureWk },
+          },
         };
         writeCache(data, 'tok', null, null, fullProviderQuota);
 
-        // Second write only carries google provider quota (claude missing/timed out)
+        // Second write only carries google weekly and claude weekly (claude fiveHour omitted)
         const partialProviderQuota = {
-          google: { weekly: { remainingFraction: 0.85, resetTime: '2026-09-10T00:00:00Z' } },
+          google: { weekly: { remainingFraction: 0.85, resetTime: futureWk } },
+          claude: { weekly: { remainingFraction: 0.75, resetTime: futureWk } },
         };
         writeCache(data, 'tok', null, null, partialProviderQuota);
 
         const payload = readCachePayload('tok');
         assert.ok(payload);
         assert.equal(payload.providerQuota.google.weekly.remainingFraction, 0.85);
-        assert.equal(payload.providerQuota.claude.weekly.remainingFraction, 0.8, 'claude provider quota must be preserved');
+        assert.equal(payload.providerQuota.claude.weekly.remainingFraction, 0.75);
+        assert.equal(payload.providerQuota.claude.fiveHour.remainingFraction, 0.4, 'non-expired sibling fiveHour window must be preserved');
+
+        // Expired previous windows must be pruned instead of surviving forever
+        const pruned = mergeProviderQuota(
+          {
+            claude: {
+              fiveHour: { remainingFraction: 0.1, resetTime: past5h },
+              weekly: { remainingFraction: 0.7, resetTime: futureWk },
+            },
+          },
+          {
+            claude: {
+              weekly: { remainingFraction: 0, resetTime: futureWk },
+            },
+          }
+        );
+        assert.equal(pruned.claude.fiveHour, undefined, 'expired fiveHour window must be pruned');
+        assert.equal(pruned.claude.weekly.remainingFraction, 0, 'explicit 0 remainingFraction must override');
+
+        // Explicit null clears a window
+        const cleared = mergeProviderQuota(
+          { claude: { fiveHour: { remainingFraction: 0.5, resetTime: future5h }, weekly: { remainingFraction: 0.8, resetTime: futureWk } } },
+          { claude: { fiveHour: null } }
+        );
+        assert.equal(cleared.claude.fiveHour, undefined);
+        assert.equal(cleared.claude.weekly.remainingFraction, 0.8);
       } finally {
         if (previousCache === null) fs.rmSync(CACHE_PATH, { force: true });
         else fs.writeFileSync(CACHE_PATH, previousCache);

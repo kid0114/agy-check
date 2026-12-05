@@ -1,4 +1,4 @@
-import { describe, test } from 'node:test';
+import { describe, test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,6 +8,18 @@ import { quotaModule, CACHE_PATH } from './_helpers/quota-test-utils.mjs';
 const { getQuota } = quotaModule;
 
 describe('quota / getQuota orchestrator', () => {
+  // These tests assert auto-mode background-refresh behavior; pin the mode so
+  // they never fail when AGY_CHECK_QUOTA_REFRESH=manual leaks in from the caller.
+  let prevQuotaRefresh;
+  beforeEach(() => {
+    prevQuotaRefresh = process.env.AGY_CHECK_QUOTA_REFRESH;
+    process.env.AGY_CHECK_QUOTA_REFRESH = 'auto';
+  });
+  afterEach(() => {
+    if (prevQuotaRefresh === undefined) delete process.env.AGY_CHECK_QUOTA_REFRESH;
+    else process.env.AGY_CHECK_QUOTA_REFRESH = prevQuotaRefresh;
+  });
+
   describe('fast path with cache', () => {
     test('returns cached quota without background refresh', async () => {
       const previousCache = fs.existsSync(CACHE_PATH) ? fs.readFileSync(CACHE_PATH, 'utf8') : null;

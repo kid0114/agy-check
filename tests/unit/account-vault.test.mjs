@@ -838,6 +838,45 @@ test('activationGen ABA fencing, alreadyFresh vault write-back, Sync serializati
       assert.equal(execRes.quotaSyncDetail, 'network_error');
       assert.equal(fallbackRefreshCalls, 0, 'executeAccountSync must NOT double-fire refresh when script emitted explicit receipt');
     }
+
+    // 6. persistToVault: 'if_saved' refreshes live Keychain + quota without enrolling an unsaved account
+    const unsavedRoot = makeTempRoot();
+    try {
+      const unsavedExpired = makeBlob({
+        email: 'unsaved@example.com',
+        accessToken: 'ya29.unsaved-exp',
+        expiry: new Date(now - 3600_000).toISOString(),
+        refreshToken: '1//unsaved-rt',
+      });
+      const unsavedFresh = makeBlob({
+        email: 'unsaved@example.com',
+        accessToken: 'ya29.unsaved-fresh',
+        expiry: new Date(now + 3600_000).toISOString(),
+        refreshToken: '1//unsaved-rt',
+      });
+      const unsavedStore = makeMemoryStore({
+        [`${KEYCHAIN_SERVICE}:${KEYCHAIN_ACCOUNT}`]: unsavedExpired,
+      });
+      const rec = await vault.refreshExpiredActiveAccount('unsaved@example.com', {
+        rootDir: unsavedRoot,
+        store: unsavedStore,
+        persistToVault: 'if_saved',
+        nowFn: () => now,
+        modelsRunner: async () => {
+          unsavedStore.map.set(`${KEYCHAIN_SERVICE}:${KEYCHAIN_ACCOUNT}`, unsavedFresh);
+          return { ok: true, exitCode: 0 };
+        },
+        quotaRefresher: async () => ({ ok: true }),
+      });
+      assert.equal(rec.ok, true);
+      assert.equal(rec.refreshed, true);
+      assert.equal(rec.quotaRefreshed, true);
+      assert.equal(rec.vaultUpdated, false, 'unsaved account must not be written to vault');
+      assert.equal(unsavedStore.map.has(`${vault.VAULT_SERVICE}:unsaved@example.com`), false);
+      assert.equal(vault.readVaultMeta(unsavedRoot).accounts['unsaved@example.com'], undefined);
+    } finally {
+      fs.rmSync(unsavedRoot, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }

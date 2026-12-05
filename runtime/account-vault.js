@@ -1010,6 +1010,7 @@ async function refreshExpiredActiveAccount(expectedEmailRaw, options = {}) {
     rootDir = null,
     expectedGen = null,
     refreshQuota = true,
+    persistToVault = 'always',
     quotaRefresher = null,
     modelsRunner = runAgyModelsRefresh,
     timeoutMs = 8000,
@@ -1069,39 +1070,44 @@ async function refreshExpiredActiveAccount(expectedEmailRaw, options = {}) {
 
     // Shared verified-fresh persistence path (runs for both refreshed AND alreadyFresh
     // so an externally refreshed token is monotonically persisted back into the vault).
-    const existing = meta.accounts[expectedEmail] || {
-      email: expectedEmail,
-      label: null,
-      savedAt: t1,
-      updatedAt: t1,
-      lastSwitchedAt: t1,
-    };
-    const mono = shouldUpdateVaultSlot(existing, afterParsed);
+    // When `persistToVault === 'if_saved'`, never silently enroll an unsaved account.
     let vaultUpdated = false;
-    if (mono.allow) {
-      const existingVaultRes = store.readRaw(VAULT_SERVICE, expectedEmail);
-      const needsVaultWrite = existingVaultRes.status !== 'ok' || existingVaultRes.raw !== afterParsed.raw;
-      if (needsVaultWrite) {
-        const wRes = store.writeRaw(VAULT_SERVICE, expectedEmail, afterParsed.raw, { isLiveSlot: false });
-        if (wRes.ok) {
-          vaultUpdated = true;
+    const isSavedInVault = Boolean(meta.accounts[expectedEmail]);
+    const shouldPersistVault = persistToVault === 'always' || (persistToVault === 'if_saved' && isSavedInVault);
+    if (shouldPersistVault) {
+      const existing = meta.accounts[expectedEmail] || {
+        email: expectedEmail,
+        label: null,
+        savedAt: t1,
+        updatedAt: t1,
+        lastSwitchedAt: t1,
+      };
+      const mono = shouldUpdateVaultSlot(existing, afterParsed);
+      if (mono.allow) {
+        const existingVaultRes = store.readRaw(VAULT_SERVICE, expectedEmail);
+        const needsVaultWrite = existingVaultRes.status !== 'ok' || existingVaultRes.raw !== afterParsed.raw;
+        if (needsVaultWrite) {
+          const wRes = store.writeRaw(VAULT_SERVICE, expectedEmail, afterParsed.raw, { isLiveSlot: false });
+          if (wRes.ok) {
+            vaultUpdated = true;
+          }
         }
-      }
-      // Only update vault-meta when the vault keyring entry actually matches afterParsed
-      // (never record unsaved credentials if store.writeRaw failed).
-      const vaultSynced = !needsVaultWrite || vaultUpdated;
-      if (vaultSynced && (vaultUpdated || existing.tokenHash !== afterParsed.tokenHash || existing.expiry !== afterParsed.expiry)) {
-        meta.accounts[expectedEmail] = {
-          ...existing,
-          updatedAt: t1,
-          expiry: afterParsed.expiry,
-          expiryMs: afterParsed.expiryMs,
-          hasRefreshToken: afterParsed.hasRefreshToken,
-          refreshTokenHash: afterParsed.refreshTokenHash,
-          tokenHash: afterParsed.tokenHash,
-          authMethod: afterParsed.authMethod,
-        };
-        writeVaultMeta(meta, rootDir);
+        // Only update vault-meta when the vault keyring entry actually matches afterParsed
+        // (never record unsaved credentials if store.writeRaw failed).
+        const vaultSynced = !needsVaultWrite || vaultUpdated;
+        if (vaultSynced && (vaultUpdated || existing.tokenHash !== afterParsed.tokenHash || existing.expiry !== afterParsed.expiry)) {
+          meta.accounts[expectedEmail] = {
+            ...existing,
+            updatedAt: t1,
+            expiry: afterParsed.expiry,
+            expiryMs: afterParsed.expiryMs,
+            hasRefreshToken: afterParsed.hasRefreshToken,
+            refreshTokenHash: afterParsed.refreshTokenHash,
+            tokenHash: afterParsed.tokenHash,
+            authMethod: afterParsed.authMethod,
+          };
+          writeVaultMeta(meta, rootDir);
+        }
       }
     }
 
@@ -1134,6 +1140,7 @@ async function refreshExpiredActiveAccount(expectedEmailRaw, options = {}) {
   }
 
   let quotaRefreshed = false;
+  let quotaReason = null;
   if (refreshQuota) {
     const effectiveGen = Number.isInteger(expectedGen) ? expectedGen : lockOutcome.activationGen;
     const commitFence = () => isActivationCurrent({
@@ -1158,13 +1165,19 @@ async function refreshExpiredActiveAccount(expectedEmailRaw, options = {}) {
           : () => refreshQuotaNow(refreshCtx);
         const qRes = await runRefresh();
         quotaRefreshed = Boolean(qRes && qRes.ok !== false && !qRes.error && commitFence());
-      } catch {
+        if (!quotaRefreshed) {
+          quotaReason = (qRes && (qRes.reason || qRes.error)) || 'quota_fetch_failed';
+        }
+      } catch (err) {
         quotaRefreshed = false;
+        quotaReason = err && err.message ? err.message : 'quota_fetch_failed';
       }
+    } else {
+      quotaReason = 'superseded';
     }
   }
 
-  return { ...lockOutcome, quotaRefreshed };
+  return { ...lockOutcome, quotaRefreshed, quotaReason };
 }
 
 async function removeSavedAccount(targetEmailRaw, options = {}) {

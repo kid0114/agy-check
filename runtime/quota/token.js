@@ -164,6 +164,7 @@ function parseTokenPayload(raw) {
     return {
       accessToken: raw.token.access_token,
       expiry: normalizeExpiryDate(raw.token.expiry),
+      hasRefreshToken: Boolean(raw.token.refresh_token),
       sourceFormat: 'antigravity-cli',
       ...(rawEmail ? { email: rawEmail } : {}),
     };
@@ -173,6 +174,7 @@ function parseTokenPayload(raw) {
     return {
       accessToken: raw.access_token,
       expiry: normalizeExpiryDate(raw.expiry || raw.expiry_date),
+      hasRefreshToken: Boolean(raw.refresh_token),
       sourceFormat: 'oauth-creds',
       ...(rawEmail ? { email: rawEmail } : {}),
     };
@@ -333,6 +335,7 @@ function readLinuxKeyringTokens(platform = process.platform, roots = getAntigrav
     const tokens = [{
       accessToken: token.accessToken,
       expiry: token.expiry,
+      hasRefreshToken: Boolean(token.hasRefreshToken),
       sourceFormat: 'linux-keyring',
       ...(token.email ? { email: token.email } : {}),
     }];
@@ -383,6 +386,7 @@ function readMacosKeychainTokens(platform = process.platform, roots = getAntigra
     const tokens = [{
       accessToken: token.accessToken,
       expiry: token.expiry,
+      hasRefreshToken: Boolean(token.hasRefreshToken),
       sourceFormat: 'macos-keychain',
       ...(token.email ? { email: token.email } : {}),
     }];

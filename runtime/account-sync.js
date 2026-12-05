@@ -1,7 +1,6 @@
 'use strict';
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { resolveAntigravityPath } = require('./paths.js');
@@ -70,6 +69,7 @@ function inspectLiveAuth(options = {}) {
       activeEmail: null,
       expiry: null,
       expired: false,
+      hasRefreshToken: false,
       sourceFormat: null,
       tokenHash: null,
       accountSwitched: false,
@@ -114,6 +114,7 @@ function inspectLiveAuth(options = {}) {
     activeEmail,
     expiry: tok.expiry || null,
     expired,
+    hasRefreshToken: Boolean(tok.hasRefreshToken),
     sourceFormat: tok.sourceFormat || null,
     tokenHash,
     accountSwitched,
@@ -129,7 +130,8 @@ function isInteractiveAgyCommand(cmd) {
   const exe = path.basename(parts[0]);
   if (exe !== 'agy' && !exe.startsWith('agy.')) return false;
   for (let i = 1; i < parts.length; i += 1) {
-    if (SKIP_FLAGS.has(parts[i])) return false;
+    const flag = parts[i].split('=', 1)[0];
+    if (SKIP_FLAGS.has(flag)) return false;
   }
   if (parts.length > 1 && SKIP_SUBCOMMANDS.has(parts[1])) return false;
   return true;
@@ -406,7 +408,7 @@ function detectRunningAgySessions(options = {}) {
 }
 
 function resolveSyncScriptPath(options = {}) {
-  const candidate = options.scriptPath || process.env.AGY_SYNC_SCRIPT || path.join(os.homedir(), 'tool-scripts', 'agy', 'agy-sync-keychain.sh');
+  const candidate = options.scriptPath || process.env.AGY_SYNC_SCRIPT || resolveAntigravityPath('agy-sync.sh');
   return candidate;
 }
 
@@ -562,7 +564,7 @@ async function executeAccountSync(options = {}) {
       timeout: 35_000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    // Single post-Sync refresh invariant: if agy-sync-keychain.sh emitted an explicit
+    // Single post-Sync refresh invariant: if the sync script emitted an explicit
     // `Quota sync: <status>` receipt (other than `skipped`), it already executed or
     // intentionally fenced the single refresh attempt — never double-fire another one.
     const quotaReceipt = parseSyncQuotaReceipt(stdout);

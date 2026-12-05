@@ -43,6 +43,7 @@ const {
   writeCache,
 } = cacheMod;
 const { fetchQuotaFromCloud, fetchTierFromCloud, fetchAccountEmail } = cloudMod;
+const { isManualQuotaRefresh } = require('./quota-mode.js');
 const { createUnavailableQuotaResult } = modelsMod;
 
 function isDifferentAccount(tok, cachedEmail) {
@@ -84,6 +85,7 @@ async function getQuota(options = {}) {
     credentialReader = readWindowsCredentialTokens,
     roots = getAntigravityRoots(),
     windowsCredentialRefreshDebounceMs = WINDOWS_CREDENTIAL_REFRESH_DEBOUNCE_MS,
+    manualRefresh = isManualQuotaRefresh(),
   } = options;
   const shouldRefreshWindowsCredential = fast && platform === 'win32';
   const refreshWindowsCredential = () => {
@@ -129,7 +131,11 @@ async function getQuota(options = {}) {
       : readCacheLastRefreshed();
     // Debounce stale/no-cache refreshes, but refresh immediately on token rotation
     // or an explicit account email change.
-    if (accountSwitched || didAccessTokenRotate(payload, tok) || Date.now() - lastRefreshed > 30 * 1000) {
+    // In manual mode the cached (possibly stale) quota keeps being served and
+    // only an account switch or a completely empty cache may trigger a request.
+    const autoRefreshDue = didAccessTokenRotate(payload, tok) || Date.now() - lastRefreshed > 30 * 1000;
+    const manualRefreshDue = lastRefreshed === 0;
+    if (accountSwitched || (manualRefresh ? manualRefreshDue : autoRefreshDue)) {
       backgroundRefresh();
     }
   }
@@ -369,6 +375,7 @@ module.exports = {
   readCacheLastRefreshed,
   readCacheFallback,
   readCacheAccountEmail: cacheMod.readCacheAccountEmail,
+  mergeProviderQuota: cacheMod.mergeProviderQuota,
   getCachedTier: cacheMod.getCachedTier,
   getCachedAccountEmail: cacheMod.getCachedAccountEmail,
   // token module

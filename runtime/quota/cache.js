@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { resolveAntigravityPath } = require('../paths.js');
-const { mergeQuotaWindows } = require('./models.js');
+const { mergeQuotaWindows, isObservationExpired } = require('./models.js');
 
 const CACHE_PATH = resolveAntigravityPath('agy-hud-quota-cache.json');
 const CACHE_LOCK_PATH = `${CACHE_PATH}.lock`;
@@ -262,6 +262,64 @@ function readCacheRaw() {
   }
 }
 
+function pruneProviderWindows(providerEntry, now = Date.now()) {
+  if (!providerEntry || typeof providerEntry !== 'object') return null;
+  const out = {};
+  for (const [k, v] of Object.entries(providerEntry)) {
+    if (k === 'fiveHour' || k === 'weekly') {
+      if (v && typeof v === 'object' && !isObservationExpired(v, now)) {
+        out[k] = v;
+      }
+    } else if (v !== undefined) {
+      out[k] = v;
+    }
+  }
+  return (out.fiveHour || out.weekly) ? out : null;
+}
+
+/**
+ * Deep-merges providerQuota per provider and per window (`fiveHour`/`weekly`).
+ * Expired previous windows are pruned first so a rolled-over bucket omitted by
+ * the next API response cannot survive indefinitely, while non-expired sibling
+ * windows are preserved across partial provider updates.
+ */
+function mergeProviderQuota(previous, incoming, now = Date.now()) {
+  const result = {};
+  if (previous && typeof previous === 'object') {
+    for (const [provider, entry] of Object.entries(previous)) {
+      const pruned = pruneProviderWindows(entry, now);
+      if (pruned) result[provider] = pruned;
+    }
+  }
+  if (incoming && typeof incoming === 'object') {
+    for (const [provider, incEntry] of Object.entries(incoming)) {
+      if (incEntry === null) {
+        delete result[provider];
+        continue;
+      }
+      if (!incEntry || typeof incEntry !== 'object') continue;
+      const mergedProv = result[provider] ? { ...result[provider] } : {};
+      for (const [k, v] of Object.entries(incEntry)) {
+        if (k === 'fiveHour' || k === 'weekly') {
+          if (v === null) {
+            delete mergedProv[k];
+          } else if (v && typeof v === 'object') {
+            mergedProv[k] = v;
+          }
+        } else if (v !== undefined) {
+          mergedProv[k] = v;
+        }
+      }
+      if (mergedProv.fiveHour || mergedProv.weekly) {
+        result[provider] = mergedProv;
+      } else {
+        delete result[provider];
+      }
+    }
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 /**
  * Write quota cache. Expires at the earliest resetTime among all buckets.
  * Uses atomic write (tmp + rename) to prevent concurrent readers from seeing
@@ -316,9 +374,7 @@ function _writeCacheUnlocked(data, tokenOrAccessToken, tier = null, accountEmail
   const resolvedEmail = accountEmail || (sameIdentity ? (previousRaw.accountEmail || null) : null);
   const incomingProviderQuota = providerQuota || data?.providerQuota || null;
   const previousProviderQuota = sameIdentity && previousRaw?.providerQuota ? previousRaw.providerQuota : null;
-  const resolvedProviderQuota = incomingProviderQuota
-    ? (previousProviderQuota ? { ...previousProviderQuota, ...incomingProviderQuota } : incomingProviderQuota)
-    : (previousProviderQuota || null);
+  const resolvedProviderQuota = mergeProviderQuota(previousProviderQuota, incomingProviderQuota, now);
   const payload = {
     version: CACHE_VERSION,
     expiresAt,
@@ -390,9 +446,7 @@ function writeAccountQuotaSnapshot(email, entry, storePath = ACCOUNT_QUOTA_STORE
     ? store.accounts[email]
     : null;
 
-  const mergedProviderQuota = entry.providerQuota
-    ? (existing?.providerQuota ? { ...existing.providerQuota, ...entry.providerQuota } : entry.providerQuota)
-    : (existing?.providerQuota || null);
+  const mergedProviderQuota = mergeProviderQuota(existing?.providerQuota || null, entry.providerQuota || null, now);
 
   store.accounts[email] = {
     email,
@@ -484,9 +538,11 @@ function persistStdinProviderQuota({
     }
     const prev = readCacheRaw();
     const sameIdentity = Boolean(prev && doesCachePayloadMatchToken(prev, token));
-    const mergedProviderQuota = sameIdentity && prev?.providerQuota
-      ? { ...prev.providerQuota, ...stdinProviderQuota }
-      : stdinProviderQuota;
+    const mergedProviderQuota = mergeProviderQuota(
+      sameIdentity ? (prev?.providerQuota || null) : null,
+      stdinProviderQuota,
+      now
+    );
     if (
       sameIdentity &&
       prev &&
@@ -588,5 +644,6 @@ module.exports = {
   readCacheLastRefreshed,
   readCacheFallback,
   readCacheAccountEmail,
+  mergeProviderQuota,
   persistStdinProviderQuota,
 };

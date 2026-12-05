@@ -68,6 +68,7 @@ describe('quota / token', () => {
         {
           accessToken: 'cli-token',
           expiry: '2026-05-20T20:10:00Z',
+          hasRefreshToken: false,
           sourceFormat: 'antigravity-cli'
         }
       );
@@ -80,9 +81,20 @@ describe('quota / token', () => {
         {
           accessToken: 'oauth-creds-token',
           expiry: '2026-05-20T12:10:00.000Z',
+          hasRefreshToken: false,
           sourceFormat: 'oauth-creds'
         }
       );
+
+      const withRefresh = parseTokenPayload({
+        token: {
+          access_token: 'cli-token',
+          refresh_token: 'secret-rt-should-not-leak',
+          expiry: '2026-05-20T20:10:00Z',
+        },
+      });
+      assert.equal(withRefresh.hasRefreshToken, true);
+      assert.equal(JSON.stringify(withRefresh).includes('secret-rt'), false);
     });
 
     test('extracts email from id_token in token payload', () => {
@@ -100,6 +112,7 @@ describe('quota / token', () => {
         {
           accessToken: 'cli-token',
           expiry: '2026-05-20T20:10:00Z',
+          hasRefreshToken: false,
           sourceFormat: 'antigravity-cli',
           email: 'active@example.com',
         }

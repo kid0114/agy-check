@@ -197,8 +197,9 @@ async function main() {
       const stdinProviderQuota = parseAgyQuota(agyData?.quota);
       if (stdinProviderQuota && !accountDrift) {
         if (Array.isArray(effectiveQuotaData)) {
+          const { mergeProviderQuota } = require('../quota/cache.js');
           effectiveQuotaData = enrichModelsWithQuotaSummary(effectiveQuotaData, stdinProviderQuota);
-          effectiveQuotaData.providerQuota = { ...(quotaData.providerQuota || {}), ...stdinProviderQuota };
+          effectiveQuotaData.providerQuota = mergeProviderQuota(quotaData.providerQuota || null, stdinProviderQuota);
         }
         // Zero-request passive sync: persist official agy stdin quota ONLY when
         // the invoking agy process has positive provenance for activeEmail and
