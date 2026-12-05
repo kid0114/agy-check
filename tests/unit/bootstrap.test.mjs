@@ -85,6 +85,13 @@ test('bootstrap does not require git clone as its runtime source', () => {
   assert.doesNotMatch(script, /git clone/);
 });
 
+test('bootstrap ships runtime/config-wizard.js required by the config command', () => {
+  const { RUNTIME_FILES } = require(path.join(projectRoot, 'scripts', 'bootstrap.js'));
+
+  assert.ok(RUNTIME_FILES.includes('runtime/config-wizard.js'));
+  assert.ok(fs.existsSync(path.join(projectRoot, 'runtime', 'config-wizard.js')));
+});
+
 test('bootstrap refreshes quota cache during setup when a token is available', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-setup-quota-home-'));
   const cachePath = CACHE_PATH;
@@ -274,4 +281,46 @@ test('bootstrap preserves existing runtime when replacement download fails', asy
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(source, { recursive: true, force: true });
   }
+});
+
+test('bootstrap ships every runtime file reached by relative requires', () => {
+  const { RUNTIME_FILES } = require(path.join(projectRoot, 'scripts', 'bootstrap.js'));
+  const shipped = new Set(RUNTIME_FILES.map(entry => entry.replace(/\\/g, '/')));
+  const runtimeDir = path.join(projectRoot, 'runtime');
+
+  const jsFiles = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name.endsWith('.js')) jsFiles.push(full);
+    }
+  };
+  walk(runtimeDir);
+  assert.ok(jsFiles.length > 0, 'expected runtime .js files to scan');
+
+  const missing = new Set();
+  const requireRe = /require\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g;
+  for (const file of jsFiles) {
+    const source = fs.readFileSync(file, 'utf8');
+    for (const match of source.matchAll(requireRe)) {
+      let resolved = path.normalize(path.join(path.dirname(file), match[1]));
+      if (!resolved.endsWith('.js')) {
+        const withJs = `${resolved}.js`;
+        if (fs.existsSync(withJs)) resolved = withJs;
+      }
+      const rel = path.relative(projectRoot, resolved).replace(/\\/g, '/');
+      if (!rel.startsWith('runtime/') || !rel.endsWith('.js')) continue;
+      assert.ok(
+        fs.existsSync(resolved),
+        `relative require target missing on disk: ${rel} (required from ${path.relative(projectRoot, file)})`
+      );
+      if (!shipped.has(rel)) missing.add(`${rel} (required from ${path.relative(projectRoot, file).replace(/\\/g, '/')})`);
+    }
+  }
+  assert.deepEqual(
+    [...missing].sort(),
+    [],
+    `RUNTIME_FILES is missing required runtime files: ${[...missing].sort().join(', ')}`
+  );
 });
